@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TEC30 Developer Reference</title>
+<style>
+  /* Deliberately tiny: body width, table borders, code/tables readable. */
+  body { max-width: 54rem; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.5; color: #111; }
+  h1, h2, h3, h4 { line-height: 1.2; }
+  table { border-collapse: collapse; margin: 1rem 0; width: 100%; }
+  th, td { border: 1px solid #999; padding: 0.25rem 0.5rem; text-align: left; vertical-align: top; }
+  th { background: #eee; }
+  pre { background: #f4f4f4; border: 1px solid #ccc; padding: 0.75rem; overflow: auto; }
+  code { background: #f4f4f4; padding: 0 0.2em; }
+  pre code { background: none; padding: 0; }
+</style>
+</head>
+<body>
+
+<h1>TEC30 Developer Reference</h1>
+
+<p>TEC30 ("Tiny Embeddable Controller", formerly miniSPU) is an <strong>8-bit, memory-to-memory softcore</strong>. There is no accumulator, no register file, no operand registers: every instruction names up to three <strong>page-0 byte cells</strong>, plus optional 8-bit immediates. Instructions are 32-bit, big-endian, fixed length, and 4-byte aligned.</p>
+
+<ul>
+  <li>Bare core: <code>rtl/tec30.sv</code> (<code>ALU_IMPL</code> selects <code>alu_x7</code> or <code>alu_generic</code>).</li>
+  <li>System: <code>rtl/tec30_soc.sv</code> = core + one memory model + page-<code>0xFF</code> peripherals.</li>
+  <li>Toolchain: external SDCC port (<code>-mtec30</code>) &rarr; flat asm &rarr; <code>astec30</code> &rarr; image.</li>
+  <li>Reference board: Basys 3 (Artix-7 XC7A35T), 100 MHz, ~160 LUT core (~189 with UART), all memory in block RAM.</li>
+  <li>License: CERN-OHL-S-2.0.</li>
+</ul>
+
+<p><b>TL;DR.</b> Five-state FSM, no classic pipeline. Direct branches are 2 cycles; a DBUS byte read costs 2 cycles (two-phase handshake). Typical compiled code runs at <strong>CPI &asymp; 4&ndash;6</strong> (IPC &asymp; 0.17&ndash;0.25), i.e. roughly 17&ndash;25 M instructions/s at 100 MHz. C-level throughput is far lower because the machine is byte-serial.</p>
+
+<hr>
+
+<h2>1. Architectural state</h2>
+
+<table>
+  <tr><th>State</th><th>Size</th><th>Notes</th></tr>
+  <tr><td><code>MP:PC</code></td><td>16-bit</td><td>Program counter; <code>PC</code> is the low byte, <code>MP</code> the page. Increments by 4; carry spills <code>PC</code>&rarr;<code>MP</code>.</td></tr>
+  <tr><td><code>C_flag</code></td><td>1</td><td>Carry / borrow flag.</td></tr>
+  <tr><td><code>Z_flag</code></td><td>1</td><td>Zero flag (ALU result == 0).</td></tr>
+  <tr><td><code>instr_reg</code></td><td>32</td><td>Current instruction (latched at the IF&rarr;next edge).</td></tr>
+  <tr><td><code>opA</code>, <code>opB</code></td><td>8 each</td><td>Captured operands.</td></tr>
+  <tr><td><code>ptr_page</code>, <code>ptr_addr</code></td><td>8 each</td><td>Pointer bytes for indirect ops.</td></tr>
+  <tr><td><code>jal_lo</code></td><td>8</td><td>Low return byte, written during the next IF.</td></tr>
+  <tr><td><code>is_*</code></td><td>6 bits</td><td>Registered decode-class bits for the executing instruction.</td></tr>
+</table>
+
+<p>Reset is <strong>active high</strong> and sets <code>MP=PC=0</code>, both flags to 0, state to <code>IF</code>, and everything else to 0. <strong>The reset vector is <code>0x0000</code>.</strong> The memory drops the low 2 address bits for fetches, so instructions must be <strong>4-byte aligned</strong> (a jump target with low bits set still fetches the containing word, but <code>PC</code> keeps the low bits &mdash; don't do it).</p>
+
+<p>Operands are <strong>page-0 addresses</strong> for the cell side; only the 16-bit address side of <code>LD</code>/<code>ST</code>/branches can reach beyond page 0.</p>
+
+<hr>
+
+<h2>2. Instruction encoding</h2>
+
+<p>Every instruction is 32 bits stored <strong>big-endian</strong>, so byte 0 (lowest address) is the opcode:</p>
+
+<pre><code> 31        24 23        16 15         8 7          0
++-------------+-------------+-------------+-------------+
+|   opcode    |     dst     |    src1     |    src2     |
++-------------+-------------+-------------+-------------+</code></pre>
+
+<p><code>alu_op = opcode[3:0]</code>, <code>invert = opcode[4]</code>, <code>no_wb = opcode[5]</code>, <code>imm1 = opcode[6]</code>, <code>imm2 = opcode[7]</code>.</p>
+
+<p>The top two bits are a <strong>class discriminator</strong>:</p>
+
+<ul>
+  <li><code>opcode[7:6] != 2'b11</code> &rarr; <strong>ALU class</strong> (with optional immediate operands).</li>
+  <li><code>opcode[7:6] == 2'b11</code> &rarr; <strong>16-bit-address class</strong> (<code>JLE</code>/<code>JAL</code>/<code>LD</code>/<code>ST</code>).</li>
+</ul>
+
+<h3>2.1 ALU class (<code>opcode[7:6] &isin; {00,01,10}</code>)</h3>
+
+<pre><code> bit:   7      6      5       4     3..0
+      imm2   imm1   no_wb  invert  alu_op</code></pre>
+
+<ul>
+  <li><code>imm1</code>: <code>src1</code> is an 8-bit immediate; otherwise a page-0 cell address.</li>
+  <li><code>imm2</code>: <code>src2</code> is an 8-bit immediate; otherwise a page-0 cell address.</li>
+  <li><strong>At most one immediate is legal.</strong> Both <code>imm1</code> and <code>imm2</code> set means <code>opcode[7:6] == 11</code>, which is the 16-bit-address class &mdash; <em>not</em> an ALU op. This is the classic encoding trap.</li>
+  <li><code>no_wb</code>: suppress result writeback (<code>tst</code>/<code>cmp</code>); flags still update.</li>
+  <li><code>invert</code>: for <code>add</code> only, turns the adder into subtract (<code>A + ~B + C</code>). Ignored by logic/shift ops.</li>
+  <li><code>opcode[3]</code> is <strong>ignored by the ALU</strong> (<code>alu_x7</code>/<code>alu_generic</code> use <code>op[2:0]</code>); the assembler emits 0, so <code>0x08&ndash;0x0F</code> alias <code>0x00&ndash;0x07</code>.</li>
+</ul>
+
+<table>
+  <tr><th><code>alu_op</code></th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th></tr>
+  <tr><td>op</td><td>ADD (ADC)</td><td>AND</td><td>OR</td><td>XOR</td><td>ASR</td><td>LSR</td><td>LSL</td><td>CSL</td></tr>
+</table>
+
+<table>
+  <tr><th>Mnemonic</th><th>Opcode</th><th>Notes</th></tr>
+  <tr><td><code>add</code></td><td><code>0x00</code></td><td>ADC: <code>A + B + C_in</code></td></tr>
+  <tr><td><code>sub</code></td><td><code>0x10</code></td><td>SBC: <code>A + ~B + C_in</code> (needs <code>C=1</code> for <code>A&minus;B</code>)</td></tr>
+  <tr><td><code>and</code></td><td><code>0x01</code></td><td>clears C</td></tr>
+  <tr><td><code>or</code></td><td><code>0x02</code></td><td>clears C</td></tr>
+  <tr><td><code>xor</code></td><td><code>0x03</code></td><td>clears C</td></tr>
+  <tr><td><code>asr</code></td><td><code>0x04</code></td><td>arithmetic right by 1</td></tr>
+  <tr><td><code>lsr</code></td><td><code>0x05</code></td><td>logical right by 1</td></tr>
+  <tr><td><code>lsl</code></td><td><code>0x06</code></td><td>logical left by 1</td></tr>
+  <tr><td><code>csl</code></td><td><code>0x07</code></td><td>rotate left through carry</td></tr>
+  <tr><td><code>tst</code></td><td><code>0x21</code></td><td>AND with <code>no_wb</code> (flags only)</td></tr>
+  <tr><td><code>cmp</code></td><td><code>0x30</code></td><td>SUB with <code>no_wb</code> (flags only; set C first)</td></tr>
+</table>
+
+<p>Add <code>0x40</code> for a <code>src1</code> immediate, <code>0x80</code> for a <code>src2</code> immediate. Shifts are unary in the datapath (only <code>A</code> is used); the assembler still encodes <code>dst</code> and <code>src1</code>, leaving <code>src2=0</code>, so the FSM will nonetheless read cell 0 into <code>opB</code> (see timing).</p>
+
+<h3>2.2 16-bit-address class (<code>opcode[7:6] == 11</code>)</h3>
+
+<pre><code> bit:  7..6   5..4    3        2        1         0
+       11    ignored  JLE=0   move:     indirect   JLE: JAL
+                    move=1   LD=0/ST=1            move: ignored</code></pre>
+
+<table>
+  <tr><th>Opcode</th><th>Mnemonic</th><th>Operation</th></tr>
+  <tr><td><code>0xC0</code></td><td><code>jle [src1:src2]</code></td><td>Jump to 16-bit literal <code>{src1,src2}</code> if <code>Z || C</code> (else fall through). <code>dst</code> ignored.</td></tr>
+  <tr><td><code>0xC1</code></td><td><code>jal [src1:src2]</code></td><td>Store return <code>{MP,PC}+4</code> (hi&rarr;<code>pg0[dst]</code>, lo&rarr;<code>pg0[dst+1]</code>), then jump unconditionally.</td></tr>
+  <tr><td><code>0xC2</code></td><td><code>jle [pg0[src1]:pg0[src2]]</code></td><td>Indirect conditional jump through a page-0 pointer. <strong>RET primitive.</strong></td></tr>
+  <tr><td><code>0xC3</code></td><td><code>jal [pg0[src1]:pg0[src2]]</code></td><td>Indirect link + jump (call through pointer).</td></tr>
+  <tr><td><code>0xC8</code></td><td><code>ld pg0[dst], [src1:src2]</code></td><td>Load byte from a full 16-bit address into page 0.</td></tr>
+  <tr><td><code>0xCA</code></td><td><code>ld pg0[dst], [{pg0[src1]:pg0[src2]}]</code></td><td>Indirect load.</td></tr>
+  <tr><td><code>0xCC</code></td><td><code>st [src1:src2], pg0[dst]</code></td><td>Store page-0 byte to a full 16-bit address.</td></tr>
+  <tr><td><code>0xCE</code></td><td><code>st [{pg0[src1]:pg0[src2]}], pg0[dst]</code></td><td>Indirect store.</td></tr>
+</table>
+
+<ul>
+  <li>For a direct <code>JLE</code>/<code>JAL</code> the <strong>branch target is <code>src1:src2</code></strong>, not <code>dst</code>.</li>
+  <li>In the move sub-class, <code>bit0</code> and <code>bits [5:4]</code> are ignored, so <code>0xC9/CB/CD/CF</code> alias <code>0xC8/CA/CC/CE</code>.</li>
+  <li>In the <code>JLE</code> sub-class, <code>bit2</code> is ignored, so <code>0xC4/0xC5</code> alias <code>0xC0/0xC1</code>.</li>
+  <li>Indirect pointer layout is <strong><code>page0[src1]</code> = high/page byte, <code>page0[src2]</code> = low/addr byte</strong>.</li>
+  <li><code>JAL</code> writes <code>dst</code> and <code>dst+1</code>; with an 8-bit <code>dst</code>, <code>dst=0xFF</code> wraps to 0. Use the ABI link pair (<code>0x01/0x02</code>) normally.</li>
+</ul>
+
+<h3>2.3 Pseudo-instructions</h3>
+
+<ul>
+  <li><code>ret</code> = <code>0xA1000000</code> (force <code>Z=1</code>, clears <code>C</code>) + <code>0xC2000102</code> (<code>jle</code> indirect through <code>pg0[1]:pg0[2]</code>, the link pair). <strong><code>ret</code> always clears carry and sets Z</strong>, so a helper whose result is a flag must end with a raw <code>jle [1,2]</code>, not <code>ret</code>.</li>
+  <li>Unconditional jump = force-Z then <code>jle</code> (<code>tst 0,0,#0</code> / <code>jle label</code>).</li>
+  <li>Load-immediate idiom = <code>add dst, #imm, zero</code> (requires carry clear; see section 3).</li>
+</ul>
+
+<hr>
+
+<h2>3. ALU and flag semantics</h2>
+
+<p><code>alu_generic.sv</code> is the golden reference:</p>
+
+<table>
+  <tr><th>Op</th><th>Result</th><th>Carry out</th></tr>
+  <tr><td>ADD</td><td><code>A + B + C_in</code></td><td>arithmetic carry</td></tr>
+  <tr><td>SUB (<code>invert</code>)</td><td><code>A + ~B + C_in</code> (SBC)</td><td>arithmetic carry</td></tr>
+  <tr><td>AND / OR / XOR</td><td>as expected</td><td><code>0</code></td></tr>
+  <tr><td>ASR</td><td><code>{A[7], A[7:1]}</code></td><td><code>A[0]</code></td></tr>
+  <tr><td>LSR</td><td><code>{1'b0, A[7:1]}</code></td><td><code>A[0]</code></td></tr>
+  <tr><td>LSL</td><td><code>{A[6:0], 1'b0}</code></td><td><code>A[7]</code></td></tr>
+  <tr><td>CSL</td><td><code>{A[6:0], C_in}</code></td><td><code>A[7]</code></td></tr>
+</table>
+
+<p><b>SUB is SBC.</b> A plain <code>A &minus; B</code> needs <code>C_in = 1</code>; with <code>C=0</code> it computes <code>A &minus; B &minus; 1</code>. Set carry before <code>sub</code>/<code>cmp</code>.</p>
+
+<h3>Flag update rules</h3>
+
+<ul>
+  <li><code>Z = (result == 0)</code> for every ALU-class op, including <code>no_wb</code> (<code>tst</code>/<code>cmp</code>).</li>
+  <li><code>C =</code> ALU carry-out for every ALU-class op.</li>
+  <li><strong>16-bit-address class (<code>LD</code>/<code>ST</code>/<code>JLE</code>/<code>JAL</code>) preserves both flags.</strong> This is why a cell-to-cell <code>mov</code> is a flag-preserving hardware <code>LD</code>, and why you can compare then branch through a <code>mov</code>.</li>
+  <li><code>jle</code> tests <strong><code>Z || C</code> only.</strong> All relational conditions (signed/unsigned <code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&gt;=</code>, <code>==</code>, <code>!=</code>) are synthesized in software: unsigned <code>&lt;=</code> is a subtract + <code>Z||C</code>, <code>==</code> is XOR&rarr;Z, signed uses the <code>A ^ 0x80</code> MSB trick.</li>
+</ul>
+
+<h3>Consequences for hand-written asm</h3>
+
+<ul>
+  <li>Use <code>and</code>/<code>or</code>/<code>xor</code>/<code>tst</code> to clear carry (all force <code>C=0</code>).</li>
+  <li>Set carry explicitly before <code>sub</code>/<code>cmp</code>. There is no single "set carry" instruction; the compiler uses an arithmetic construction or the <code>_tec_setc</code> helper.</li>
+  <li><code>add dst,#imm,zero</code> is ADC, so it adds in the carry flag. Load immediates with carry clear (the compiler tracks this with <code>carry_state</code>), or use <code>or dst,#imm,zero</code> (clears C) as a carry-independent byte load.</li>
+</ul>
+
+<hr>
+
+<h2>4. Execution model, clock, IPC/CPI</h2>
+
+<h3>4.1 FSM and bus timing</h3>
+
+<p>Five states, one transition per clock, fully synchronous, single clock domain:</p>
+
+<pre><code>IF &rarr; DE_SRC1 &rarr; DE_SRC2 &rarr; DE_IND &rarr; EX_WB &rarr; IF</code></pre>
+
+<p>There is <strong>no classic pipeline</strong>; the only overlap is that the <strong>IBUS prefetch for <code>next_pc</code> runs during <code>EX_WB</code></strong>, so a normal IF state is 1 cycle. A direct <code>JLE</code>/<code>JAL</code> skips operand states entirely (<code>IF &rarr; EX_WB</code>).</p>
+
+<table>
+  <tr><th>Class</th><th>States visited</th></tr>
+  <tr><td>ALU (reg/imm)</td><td><code>IF, DE_SRC1, DE_SRC2, EX_WB</code></td></tr>
+  <tr><td>Shift</td><td><code>IF, DE_SRC1, DE_SRC2, EX_WB</code> (src2 is cell 0)</td></tr>
+  <tr><td>Direct <code>LD</code>/<code>ST</code></td><td><code>IF, DE_SRC1, EX_WB</code></td></tr>
+  <tr><td>Indirect <code>LD</code>/<code>ST</code></td><td><code>IF, DE_SRC1, DE_SRC2, DE_IND, EX_WB</code></td></tr>
+  <tr><td>Direct <code>JLE</code>/<code>JAL</code></td><td><code>IF, EX_WB</code></td></tr>
+  <tr><td>Indirect <code>JLE</code>/<code>JAL</code> (<code>RET</code>, pcall)</td><td><code>IF, DE_SRC1, DE_SRC2, EX_WB</code></td></tr>
+</table>
+
+<p><strong>Q-bus timing:</strong> IBUS is a 1-cycle synchronous read. DBUS uses a <strong>two-phase read</strong> owned by <code>tec30_soc</code> (a <code>dbus_busy</code> flag + one-cycle <code>vld</code> pulse), which costs <strong>2 cycles per DBUS byte read</strong>. Writes cost 1 cycle. All stock memory models respond in one cycle. If a future memory adds wait states, IF/DE states stretch (valid/ready handshake).</p>
+
+<h3>4.2 Cycle count per instruction (steady state, no wait states)</h3>
+
+<p>Let <code>R = 2</code> cycles per DBUS byte read:</p>
+
+<table>
+  <tr><th>Instruction</th><th>Cycles</th><th>Breakdown</th></tr>
+  <tr><td>Direct <code>JLE</code> (taken or not)</td><td><strong>2</strong></td><td>IF + EX</td></tr>
+  <tr><td>Direct <code>JAL</code></td><td><strong>2</strong></td><td>IF + EX (low return byte piggybacks on next IF)</td></tr>
+  <tr><td>ALU reg,reg</td><td><strong>6</strong></td><td>IF + R + R + EX</td></tr>
+  <tr><td>ALU imm,reg</td><td><strong>5</strong></td><td>IF + 1 + R + EX</td></tr>
+  <tr><td>ALU reg,imm</td><td><strong>5</strong></td><td>IF + R + 1 + EX</td></tr>
+  <tr><td>Shift (<code>asr/lsr/lsl/csl</code>)</td><td><strong>6</strong></td><td>IF + R + R + EX</td></tr>
+  <tr><td><code>tst</code> / <code>cmp</code></td><td>same as ALU</td><td>flags only, no write</td></tr>
+  <tr><td>Direct <code>LD</code> / <code>ST</code></td><td><strong>4</strong></td><td>IF + R + EX(write)</td></tr>
+  <tr><td>Indirect <code>LD</code> / <code>ST</code></td><td><strong>8</strong></td><td>IF + R + R + R + EX</td></tr>
+  <tr><td>Indirect <code>JLE</code> (<code>RET</code>) / <code>JAL</code></td><td><strong>6</strong></td><td>IF + R + R + EX</td></tr>
+</table>
+
+<p><strong>Edge cases:</strong> the very first fetch after reset (no prefetch) costs 2 cycles; a direct branch has <strong>no taken/not-taken penalty</strong> because the target is prefetched during <code>EX_WB</code>.</p>
+
+<h3>4.3 CPI / IPC / throughput</h3>
+
+<table>
+  <tr><th>Metric</th><th>Value</th></tr>
+  <tr><td>Best-case sustained</td><td>2 cycles/instruction &rarr; <strong>IPC 0.5</strong> (50 M instr/s @ 100 MHz)</td></tr>
+  <tr><td>Typical compiled mix</td><td><strong>CPI &asymp; 4&ndash;6</strong>, IPC &asymp; 0.17&ndash;0.25 &rarr; roughly <strong>17&ndash;25 M instructions/s @ 100 MHz</strong></td></tr>
+  <tr><td>Worst single instruction</td><td>8 cycles &rarr; IPC 0.125</td></tr>
+</table>
+
+<p>This is raw <em>instruction</em> throughput. C-level performance is much lower: TEC30 is byte-serial and memory-memory, so each C operation expands into many loads/stores/ALU ops and helper calls.</p>
+
+<h3>4.4 Clock and reset</h3>
+
+<ul>
+  <li>Board clock: <strong>100 MHz</strong> (<code>create_clock -period 10.000</code>), defined in <code>xdc/basys3.xdc</code> and used by the datasheet/synthesis scripts.</li>
+  <li><code>tec30_reset</code>: saturating POR counter (<code>POR_BITS=4</code>, ~15 cycles &asymp; 150 ns) ORed with a 2-FF-synchronized <code>btnC</code>. Active-high reset. Board self-resets at configuration.</li>
+  <li>UART and core share the same clock; no CDC besides the 2-FF synchronizers on <code>rx</code>/<code>btn</code>.</li>
+</ul>
+
+<hr>
+
+<h2>5. Memory, boot, and images</h2>
+
+<h3>5.1 Address map</h3>
+
+<p>One 16-bit byte address space.</p>
+
+<table>
+  <tr><th>Range</th><th>Use</th></tr>
+  <tr><td><code>0x0000&ndash;0x00FF</code></td><td>Zero page: machine zero, link/SP/ret cells, register pool <code>f0&ndash;f31</code>, frame/work cells.</td></tr>
+  <tr><td><code>0x0100&ndash;0x01FF</code></td><td>Software stack (page 1), used for self-recursion / <code>__reentrant</code> frames.</td></tr>
+  <tr><td><code>0x0200&ndash;0xFEFF</code></td><td>Code + data (single flat space; <code>astec30</code> lays code first, then data).</td></tr>
+  <tr><td><code>0xFF00&ndash;0xFFFF</code></td><td>Peripheral MMIO, never RAM.</td></tr>
+</table>
+
+<p>Byte order is <strong>big-endian everywhere</strong>: instruction words, 16-bit addresses, pointers, <code>.dw</code>, multi-byte C values (byte 0 = most significant at the lowest address).</p>
+
+<h3>5.2 Harvard model (<code>tec30_mem_harvard</code>)</h3>
+
+<ul>
+  <li>IBUS &rarr; <code>CODE_WORDS &times; 32</code> instruction ROM (power-of-two depth).</li>
+  <li>DBUS &rarr; <code>DATA_BYTES &times; 9</code> byte RAM (parity bit unused, always 0).</li>
+  <li>Code cannot be read/written as data; data cannot execute.</li>
+  <li>Images: <code>CODE_HEX</code> (<code>$readmemh</code> at word 128 = <code>0x0200</code>), <code>DATA_HEX</code> (or <code>DATA_LO_HEX</code>/<code>DATA_HI_HEX</code> when <code>DATA_BYTES &gt; 32768</code>).</li>
+  <li>If <code>CODE_HEX</code> is empty, it boots a demo "Yay!" program.</li>
+  <li><code>DATA_BYTES=64K</code> is implemented as two 32K banks, read into registers and muxed. A single 64K inferred RAM cascades RAMB36Es and trips Vivado DRC REQP-1962; a conditional bank read falls back to LUTRAM.</li>
+</ul>
+
+<h3>5.3 Modified-Harvard model (<code>tec30_mem_modified</code>)</h3>
+
+<ul>
+  <li>One true-dual-port RAM (<code>SIZE</code> bytes as <code>SIZE/4 &times; 36</code>) serves both buses; a DBUS write <strong>overwrites code</strong> and is fetchable.</li>
+  <li>IBUS fetches the big-endian word at <code>adr[15:2]</code>; DBUS reads/writes the byte at <code>adr[15:2]</code>/<code>adr[1:0]</code> (lane 0 = bits <code>[31:24]</code>).</li>
+  <li>IBUS returns a two-word <strong>boot shim</strong> for <code>0x0000&ndash;0x0007</code> (<code>and 0,#0,zero; jle 0x0200</code>), because the unified array would collide with the machine-zero cell at 0. DBUS always sees the array (cell 0 = 0).</li>
+  <li>Image is <code>$readmemh</code> at word 128 (<code>0x0200</code>).</li>
+  <li><code>SIZE &le; 4096</code> can be backed by the asymmetric <code>1K&times;36</code>/<code>4K&times;9</code> RAMB36E1 (see <code>tec30_ds_hybrid.sv</code>).</li>
+</ul>
+
+<h3>5.4 Boot flow</h3>
+
+<ol>
+  <li>Core resets to <code>MP:PC = 0</code>.</li>
+  <li>Memory serves a trampoline at 0: <code>and 0,#0,zero</code> (force Z, <code>no_wb</code>) then <code>jle 0x0200</code>.</li>
+  <li>Flat images begin at <code>0x0200</code>. If a <code>main</code> symbol exists, <code>astec30</code> emits the entry sequence there (optional <code>SP=0x0100</code> preamble when recursion helpers are linked, then <code>jal main</code>); global-init stores are placed before that jump.</li>
+  <li>FSX images are not self-booted: the loader places the file at <code>base</code> and enters the code section directly (no synthetic <code>jal main</code>), so <code>main</code>'s <code>ret</code> returns to the loader.</li>
+</ol>
+
+<h3>5.5 Image tools</h3>
+
+<ul>
+  <li><code>scripts/mkimg.py prog.dum prog_words.hex prog_bytes.hex</code>: <code>.dum</code> (raw bytes from <code>0x0200</code>) &rarr; one big-endian 32-bit word per line (for the code ROM/word image) + one byte per line (for data).</li>
+  <li><code>scripts/splitimg.py bytes.hex lo.hex hi.hex</code>: split a 64K data image into two 32K banks (low at <code>0x0200</code>, high at <code>0x0000</code>).</li>
+  <li>Benign iverilog warnings: the ROM/RAM arrays are sized 16K/64K, the image covers only the used part.</li>
+</ul>
+
+<h3>5.6 FSX format (<code>astec30 -f fsx</code>)</h3>
+
+<p>Flat static executable, all fields big-endian:</p>
+
+<ul>
+  <li>12-byte header: <code>BA DD 1E</code> magic, version <code>1</code>, <code>hw_mask</code> (<code>0x10</code> = UART), <code>code_ofs</code> (u16), <code>total_size</code> (u16), <code>reloc_ofs</code> (u16), reserved byte.</li>
+  <li>Data section <code>[12, code_ofs)</code>, code <code>[code_ofs, reloc_ofs)</code>, relocation table at <code>reloc_ofs</code>: <code>count</code> (u16) then 6-byte entries <code>{section, width, offset, value}</code> (<code>offset</code>/<code>value</code> u16).</li>
+  <li><code>section</code>: 0 = code-relative, 1 = data-relative. <code>width</code>: 0 = 16-bit patch, 1 = high byte, 2 = low byte. Each entry carries the full 0-based value; the loader writes <code>base + value</code> (an <strong>overwrite</strong>, idempotent), so an image can be relocated and rerun.</li>
+  <li><code>total_size</code> is 16-bit &rarr; FSX capped at 64 KB.</li>
+</ul>
+
+<p><b>Doc drift.</b> <code>compiler/astec30/asm.md</code> still says FSX is "not implemented"; that is <em>stale</em> &mdash; the assembler, <code>sim.py</code>, and <code>tests/run_fsx_tests.py</code> implement it. <code>-m harvard</code> <em>is</em> still a stub (only <code>unified</code> accepted).</p>
+
+<hr>
+
+<h2>6. SoC, Q-bus, and peripherals</h2>
+
+<h3>6.1 Q-bus contract</h3>
+
+<ul>
+  <li>Two channels: <strong>IBUS</strong> (32-bit fetch) and <strong>DBUS</strong> (8-bit data), each a Valid/Ready/EOM stream.</li>
+  <li>Master (core) drives <code>adr</code>, <code>rdy</code>, <code>we</code>, <code>wdata</code>; slave answers registered <code>data</code>, <code>vld</code>, <code>eom</code> one cycle later. Transaction ends on <code>vld &amp; rdy &amp; eom</code>.</li>
+  <li><code>tec30_soc</code> owns the DBUS two-phase read handshake and computes the page-<code>0xFF</code> select once. Memory models are pure data providers (keyed on registered address); peripherals are drop-in Q-bus slaves.</li>
+  <li>Adding a peripheral = one module + one <code>if (HAS_X)</code> guard in <code>tec30_soc</code>; no core/memory changes. Future tags: <code>IC</code> (interrupt controller), <code>W</code> (Wishbone), <code>A4L</code> (AXI4-Lite).</li>
+</ul>
+
+<h3>6.2 Variants (parameters on <code>tec30_soc</code>)</h3>
+
+<ul>
+  <li>Board tag: <code>X7</code> &rarr; <code>alu_x7</code> (<code>ALU_IMPL=0</code>), <code>G</code>/<code>LI430</code> &rarr; <code>alu_generic</code> (<code>ALU_IMPL=1</code>).</li>
+  <li>Peripheral tags: <code>U</code> = UART; future <code>IC</code>, <code>W</code>, <code>A4L</code>.</li>
+  <li>Examples: <code>TEC30X7</code> (bare core), <code>TEC30X7U</code> (X7 + UART), <code>TEC30GU</code>, <code>TEC30X7UIC</code>.</li>
+  <li><code>tec30_soc</code> params: <code>ALU_IMPL</code>, <code>MEM_MODEL</code>, <code>CODE_WORDS</code>, <code>DATA_BYTES</code>, <code>CODE_HEX</code>, <code>DATA_HEX</code>, <code>DATA_LO_HEX</code>, <code>DATA_HI_HEX</code>, <code>SIZE</code>, <code>IMG_HEX</code>, <code>HAS_UART</code>.</li>
+</ul>
+
+<h3>6.3 UART (page <code>0xFF</code>, 115200 8N1)</h3>
+
+<table>
+  <tr><th>Address</th><th>Access</th><th>Meaning</th></tr>
+  <tr><td><code>0xFF00</code></td><td>read</td><td>RX data; <strong>read pops</strong> the buffered byte</td></tr>
+  <tr><td><code>0xFF01</code></td><td>write</td><td>TX data</td></tr>
+  <tr><td><code>0xFF02</code></td><td>read</td><td>status: <code>bit0 = TX ready (~busy)</code>, <code>bit1 = RX ready</code></td></tr>
+</table>
+
+<ul>
+  <li><code>CLK_HZ=100 MHz</code>, <code>BAUD=115200</code> (<code>DIV=868</code>).</li>
+  <li>TX has a one-byte holding buffer (a mid-frame write is buffered, not dropped), initial FF values + idle-high line.</li>
+  <li>RX oversamples at bit centers, one-byte buffer; a byte arriving while full is dropped (overrun). Polled REPLs never hit it.</li>
+  <li>MMIO is polled; there are no interrupts in the current design.</li>
+</ul>
+
+<hr>
+
+<h2>7. Toolchain: SDCC C port</h2>
+
+<p>The port is <strong>not in this repo</strong> (it is submitted upstream); the canonical overlay lives in <code>compiler/sdcc-tec30/src/tec30/</code> (gitignored), symlinked into a top-level <code>sdcc/</code> checkout by <code>setup.sh</code>, with <code>registration.patch</code> for registration.</p>
+
+<h3>7.1 Usage</h3>
+
+<pre><code>sdcc -mtec30 -S -o prog.asm prog.c
+astec30 -f dum -o prog.dum prog.asm
+# or: -f bin | hex | fsx</code></pre>
+
+<p>Then bake the image in by parameterizing <code>tec30_x7u</code> (<code>CODE_WORDS</code>/<code>DATA_BYTES</code>/<code>CODE_HEX</code>/<code>DATA_*</code> for Harvard, or <code>IMG_HEX</code> for modified).</p>
+
+<p><b><code>-o</code> is mandatory</b> for <code>sdcc -S</code>: without it, <code>glue()</code> crashes appending <code>port-&gt;assembler.file_ext</code> (NULL &mdash; tec30 has no asxxxx assembler). The port's <code>glue.c</code> strips the shared glue's asxxxx area banners/section comments, so <code>-S</code> output is one flat linear assembly file.</p>
+
+<h3>7.2 Target options and flags</h3>
+
+<table>
+  <tr><th>Option</th><th>Effect</th></tr>
+  <tr><td><code>-mtec30</code></td><td>Select the port.</td></tr>
+  <tr><td><code>--int16</code> (default) / <code>--int32</code></td><td>int width in bytes (2 or 4; sets <code>port-&gt;s.int_size</code>).</td></tr>
+  <tr><td><code>--ram-size=&lt;n|4k|4KiB|64k&gt;</code></td><td>Accepted and validated to 256..65536 bytes. <strong>Caveat:</strong> the parsed value (<code>tec30_ram_size</code>) is stored but not consumed by the installed codegen sources; treat it as documentation/future, not a layout change.</td></tr>
+  <tr><td><code>options.noOverlay = 1</code></td><td>Default: non-reentrant params/locals are unique DSEG cells, no overlay segment.</td></tr>
+  <tr><td>no device lib / ucsim</td><td>Build with <code>--disable-ucsim --disable-device-lib</code>. Don't assume libc (<code>printf</code>, <code>malloc</code>); examples roll their own UART I/O.</td></tr>
+  <tr><td>MMIO</td><td>Access through <code>volatile unsigned char *</code> (e.g. <code>((volatile unsigned char *)0xFF01)</code>).</td></tr>
+</table>
+
+<p>Standard SDCC pipeline otherwise works (<code>-S</code>, <code>--opt-*</code>, peephole on by default).</p>
+
+<h3>7.3 Building the port</h3>
+
+<pre><code>cd compiler/sdcc-tec30 &amp;&amp; ./setup.sh [../../sdcc]
+cd sdcc &amp;&amp; ./configure --disable-ucsim --disable-device-lib \
+    --disable-&lt;every non-tec30 port&gt; &amp;&amp; make sdcc-cc</code></pre>
+
+<ul>
+  <li>Fast dev: disable every port except tec30 (only tec30 is built).</li>
+  <li><strong>Symlink mtime gotcha:</strong> port sources are per-file symlinks whose mtime does not track the overlay target. After editing <code>compiler/sdcc-tec30/</code>, run <code>touch sdcc/src/tec30/*.c</code> (or delete <code>sdcc/src/tec30/*.o port.a</code>) before <code>make sdcc-cc</code>, or the build is skipped.</li>
+  <li>New port <code>.c</code> files must be added to <code>setup.sh</code>'s symlink list and linked.</li>
+  <li>Current checkout reports <code>SDCC : tec30 TD- 4.5.2</code>.</li>
+</ul>
+
+<h3>7.4 Debug/diagnostic environment variables</h3>
+
+<table>
+  <tr><th>Variable</th><th>Effect</th></tr>
+  <tr><td><code>TEC30_DBG=1</code></td><td>Dump the iCode chain to stderr during codegen.</td></tr>
+  <tr><td><code>TEC30_DBG2=1</code></td><td>Extra codegen tracing (specific paths, e.g. calls).</td></tr>
+  <tr><td><code>TEC30_NOPEEP=1</code></td><td>Disable the peephole pass.</td></tr>
+  <tr><td><code>TEC30_FRAME_BASE</code></td><td>Override page-0 frame base (default <code>0x32</code>).</td></tr>
+  <tr><td><code>TEC30_FRAME_LIMIT</code></td><td>Override frame limit (default <code>0xC0</code>).</td></tr>
+</table>
+
+<h3>7.5 ABI / zero-page layout</h3>
+
+<table>
+  <tr><th>Range</th><th>Use</th></tr>
+  <tr><td><code>0x00</code></td><td>machine zero (must stay 0)</td></tr>
+  <tr><td><code>0x01&ndash;0x02</code></td><td>link/return pair <code>lr</code> (hi, lo)</td></tr>
+  <tr><td><code>0x03&ndash;0x04</code></td><td>software stack pointer pair <code>sp</code> (hi, lo)</td></tr>
+  <tr><td><code>0x05&ndash;0x0F</code></td><td>return staging (<code>ret_hi</code> at <code>0x05</code>, up to 11 bytes) + codegen work cells</td></tr>
+  <tr><td><code>0x10&ndash;0x2F</code></td><td>register pool <code>f0&ndash;f31</code> (<code>f&lt;k&gt; = 0x10+k</code>); <code>0x18/0x19</code> reserved as last-arg window, <code>0x2D&ndash;0x2F</code> frame-address/carry scratch</td></tr>
+  <tr><td><code>0x30&ndash;0x31</code></td><td>reentrant frame pointer <code>FP</code></td></tr>
+  <tr><td><code>0x32&ndash;0xBF</code></td><td>non-reentrant per-function frame/spill (lr save + live-temp spills); <strong>142-byte global budget shared by all call-making functions</strong></td></tr>
+  <tr><td><code>0xC0&ndash;0xDF</code></td><td>float library frame</td></tr>
+  <tr><td><code>0xE0&ndash;0xFF</code></td><td>wide-helper workspace</td></tr>
+  <tr><td><code>0x100&ndash;0x1FF</code></td><td>page-1 software stack</td></tr>
+</table>
+
+<h4>Arguments and returns</h4>
+
+<ul>
+  <li>Non-reentrant params are named <code>_&lt;func&gt;_PARM_&lt;n&gt;</code> in DSEG (<code>0x200+</code>), <strong>big-endian</strong> (byte 0 = MSB).</li>
+  <li>A non-reentrant function's last parameter, if &le; 2 bytes, passes in <code>f8/f9</code> (<code>0x18/0x19</code>) instead of PARM cells. Only the <em>last</em> one: the window is caller-saved across calls.</li>
+  <li>Return value in staging cells <code>0x05+</code> (big-endian; 2 bytes in <code>0x05&ndash;0x06</code>, up to 11 bytes through <code>0x0F</code>).</li>
+  <li>A return-only temporary (defined once, sole use is <code>RETURN</code>, no intervening call) is allocated directly in staging (&le; 4 bytes), so the defining op writes there and the epilogue copy vanishes.</li>
+  <li>Direct calls: store args, <code>jal callee</code>. A function that itself calls saves <code>lr</code> in its frame cells; live temps are spilled around calls. The port records transitive callee clobbers and saves only live temps the callee can clobber; unknown callees (indirect/forward/reentrant/self-recursive) use the full mask.</li>
+  <li>Structs/unions: member access &rarr; address arithmetic + dereference; whole-aggregate copy/param &rarr; <code>__memcpy</code>; aggregate returns &le; 11 bytes via staging; larger unsupported.</li>
+  <li>Pointers are 2-byte near/data. Code and data share one space (<code>unified_code_data</code>), so <code>__code</code> maps to near and string literals assign to plain <code>char *</code>.</li>
+</ul>
+
+<h3>7.6 Recursion / stack</h3>
+
+<ul>
+  <li><strong>Self-recursion only.</strong> A self-recursive function pushes data params (inline, before args are overwritten), autos, and its whole page-0 region around each self-call via <code>__rtpush_a</code>/<code>__rtpop_a</code> on the page-1 stack. <code>astec30</code> emits an <code>SP=0x0100</code> preamble before <code>main</code> when these helpers are linked.</li>
+  <li><code>__reentrant</code> functions use a stack frame with <code>FP=0x30/0x31</code> and an indirect <code>jal [10,11]</code> for <code>PCALL</code>; calls through function pointers use this.</li>
+  <li><strong>Unsupported:</strong> mutual recursion, <code>long double</code> (48-bit), struct returns &gt; 11 bytes.</li>
+</ul>
+
+<h3>7.7 Codegen quirks, bugs, and rules</h3>
+
+<ul>
+  <li><strong>No initialized globals.</strong> <code>static int x = 5;</code> emits an unlabeled init block that <code>astec30</code> places at <code>0x200</code> <em>before</em> the <code>jal main</code>; it returns to <code>lr=0</code> and the CPU loops at the trampoline. Keep state in BSS and seed it in <code>main()</code>.</li>
+  <li><strong><code>return &lt;struct lvalue&gt;</code></strong> (e.g. an array element such as <code>vstk[0]</code>) emits only a 2-byte return and leaves the rest stale. <code>return &lt;local struct&gt;</code> copies all bytes. <code>eval_expr</code> copies field-by-field into a local on purpose &mdash; do not "simplify" that back. (This was why every string value printed empty.)</li>
+  <li><strong>Narrow-operand promotion:</strong> copying a <code>char</code> into a wider cell must zero/sign-extend the high bytes (<code>tec30_copy_to_cell</code>, mirroring <code>tec30_byte_text</code>). The promotion of a narrow operand into an ALU high byte fills with the machine-zero cell, never the literal <code>#0</code> (an <code>and dst,#a,#b</code> would decode as a branch).</li>
+  <li><strong>Frame exhaustion:</strong> the 142-byte page-0 frame region is global; a large translation unit can exhaust it and codegen silently drops frames/spills, corrupting returns. Override <code>TEC30_FRAME_LIMIT</code> only if the unit links no float/wide helper (those use <code>0xC0&ndash;0xFF</code>).</li>
+  <li><strong>Carry discipline:</strong> <code>add</code> is ADC (load-immediate needs <code>C=0</code>), <code>sub</code> is SBC (needs <code>C=1</code>). <code>carry_state</code> elides redundant <code>tst</code> clears before flag-setting <code>or/and/xor/tst</code>, but <code>mov</code> preserves flags and <code>add/sub/shift/branch</code> consume/invalidate them.</li>
+  <li>A helper returning a flag must use a raw <code>jle [1,2]</code>, not <code>ret</code> (<code>ret</code>'s <code>tst</code> clears carry).</li>
+  <li><code>&lt;=</code>/<code>&gt;=</code> are emitted via <code>LE_OP</code>/<code>GE_OP</code> iCodes (never multi-char <code>'&lt;='</code> constants).</li>
+  <li>Bitfields are packed/unpacked by pointer read/write; <code>(x&gt;&gt;k)&amp;1</code>/<code>x&amp;pow2</code> in boolean context emits <code>GETABIT</code>.</li>
+</ul>
+
+<h3>7.8 Peephole / optimization</h3>
+
+<p>Peephole on by default (<code>peeph.def</code>):</p>
+
+<ul>
+  <li>drop dead copies, drop self-copies;</li>
+  <li>forward a copy chain's original source past a dead intermediate;</li>
+  <li>forward an ALU result into an adjacent copy's destination;</li>
+  <li>drop a force-Z/carry-clear <code>tst 0,0,#0</code> before a flag-setting <code>or</code>/<code>and</code>/<code>xor</code>/<code>tst</code>;</li>
+  <li>fold <code>ADDRESS_OF</code> consumed only by the following pointer access straight into work cells 10/11.</li>
+</ul>
+
+<p>A cell-to-cell <code>mov</code> is the hardware <code>LD</code>, so these rewrites never disturb carry.</p>
+
+<p><strong>Constant folding:</strong> constant <code>*</code> up to 13 bits / 8 set bits &rarr; inline shift-and-add; constant power-of-two <code>/</code>/<code>%</code> &rarr; shift/mask (signed divide truncates toward zero, signed remainder keeps C99 sign). Variable <code>* / %</code> and shifts call runtime helpers from <code>compiler/astec30/rt/</code> (16/32/64-bit mul/div/mod, variable shifts, <code>__memcpy</code>, float library, recursion helpers). Constants fold so those helper calls are often avoided.</p>
+
+<p><strong>Outlining that pays</strong> (in <code>rt/lib.asm</code>, auto-included): <code>_tec_ptrinc</code>, <code>_tec_flush56</code>, <code>_tec_setc</code>, <code>_tec_shladd16</code>. Outlining per-call save/restore was measured and rejected (~0.7 KB worse on the ~55 KB BASIC image).</p>
+
+<hr>
+
+<h2>8. Assembler <code>astec30</code></h2>
+
+<h3>8.1 Syntax</h3>
+
+<pre><code>&lt;mnemonic&gt; &lt;operand&gt;, &lt;operand&gt;, ...   ; comment</code></pre>
+
+<ul>
+  <li><code>#imm</code> = 8-bit immediate (one per ALU instruction).</li>
+  <li><code>#&lt;label</code> / <code>#&gt;label</code> = low/high byte of a label/address, optional <code>+offset</code>.</li>
+  <li><code>name:</code> / <code>name::</code> labels (<code>::</code> public; identical on this single-file target).</li>
+  <li><code>&lt;name</code> / <code>&gt;name</code> low/high byte; <code>name+2</code> label+offset; numbers like <code>0x1234</code>, <code>4096</code>, <code>255</code>.</li>
+  <li>A 16-bit operand slot (branch target, <code>mov</code> address) takes a full label/number; the assembler splits high first.</li>
+  <li>Register vocabulary: <code>f&lt;k&gt;</code> = cell <code>0x10+k</code> (k=0..31); <code>zero</code>=<code>0x00</code>, <code>lr</code>=<code>0x01</code>, <code>sp</code>=<code>0x03</code>, <code>ret</code>=<code>0x05</code>; any page-0 cell can be a plain number.</li>
+</ul>
+
+<h3>8.2 Directives (compiler-emitted; accepted by astec30)</h3>
+
+<p><code>.module</code>, <code>.globl</code> (ignored), <code>.equ</code>, <code>.db</code>, <code>.dw</code> (big-endian), <code>.ds</code> (reserve RAM), <code>.ascii</code> (C escapes). Data directives are gathered into the data region regardless of position; code and data share the space from <code>0x0200</code>.</p>
+
+<h3>8.3 Instruction forms and gotchas</h3>
+
+<ul>
+  <li>ALU: <code>add/sub/and/or/xor dst, src1, src2</code>; at most one <code>#imm</code>; <code>dst/src1/src2</code> are page-0 cells otherwise.</li>
+  <li>Shifts: <code>asr/lsr/lsl/csl dst, src</code> (one source byte, shifted by 1).</li>
+  <li>Flags-only: <code>tst dst,src1,src2</code> (AND, no_wb), <code>cmp dst,src1,src2</code> (SUB, no_wb; set carry first).</li>
+  <li><code>mov</code> always has one page-0 cell side and one memory/address side (bare 16-bit address, no <code>#</code>):
+    <ul>
+      <li><code>mov f0, 4096</code> = load; <code>mov 4096, f0</code> = store.</li>
+      <li><code>mov f0, start</code> = load the <strong>byte at</strong> <code>start</code> (not the address).</li>
+      <li><code>mov f1, f2</code> = <strong>cell-to-cell hardware LD</strong>: reads the byte at <code>f2</code>'s zero-page address into <code>f1</code>. Since page 0 is identity-mapped this is a copy, and it preserves flags.</li>
+      <li><code>mov f0, [f1,f2]</code> / <code>mov [f1,f2], f0</code> = indirect load/store through <code>{pg0[f1]:pg0[f2]}</code>.</li>
+    </ul>
+  </li>
+  <li>Branches: <code>jle label</code> (if <code>Z||C</code>), <code>jle [f1,f2]</code> (RET primitive), <code>jal label</code>, <code>jal [f1,f2]</code> (call through pointer).</li>
+  <li><code>ret</code> = force-Z + <code>jle [lr]</code>.</li>
+</ul>
+
+<h3>8.4 Output formats</h3>
+
+<p><code>-f dum</code> (default; raw bytes from <code>0x0200</code>), <code>-f bin</code> (same blob), <code>-f hex</code> (Intel HEX), <code>-f fsx</code> (relocatable). <code>-m unified</code> (default) or <code>-m harvard</code> (stub, errors as unimplemented). Default output name is derived from the input.</p>
+
+<h3>8.5 Runtime helper auto-include</h3>
+
+<p><code>astec30</code> auto-includes referenced helpers from <code>rt/</code> (16/32/64-bit mul/div/mod, variable shifts, <code>__memcpy</code>, float library, <code>__rtpush_a</code>/<code>__rtpop_a</code>) based on undefined symbols. It locates <code>rt/</code> <strong>relative to the binary path</strong> (<code>&lt;dir-of-astec30&gt;/rt</code>), so keep the executable next to <code>rt/</code> or invoke it by its installed path.</p>
+
+<h3>8.6 Functional simulator</h3>
+
+<p><code>compiler/astec30/sim.py</code>: runs a <code>.dum</code> image at <code>0x0200</code>, or an FSX at an arbitrary base; prints the ret-staging cells (pass a width; default 2). It is a <strong>functional</strong> model &mdash; not cycle-accurate and not cross-checked against the RTL. <code>make sim_c</code> runs the real <code>tec30_x7u</code> RTL on a compiled C image.</p>
+
+<hr>
+
+<h2>9. Verification and build commands</h2>
+
+<pre><code>make sim          # tb_alu (25 vectors) + tb_cpu (pipeline regression) + tb_board (UART "Yay!")
+make sim_ds       # pure vs hybrid datasheet equivalence
+make sim_c        # PalMon (prebuilt C image) on tec30_x7u RTL
+make sim_mem      # modified-Harvard: a DBUS write is fetchable
+make formal       # alu_equiv + cpu_equiv (SymbiYosys, smtbmc z3)
+make test_astec30 # astec30 FSX flat vs relocatable + relocation (incl. carry)
+make synth        # synthesis-only of the core
+make vivado       # full bitstream of tec30_x7u
+make vivado_c     # bitstream with the prebuilt PalMon image baked in
+make ds           # bare / pure / hybrid spec-sheet builds
+make lint         # Verilator (known broken on some boxes; prefer iverilog/sby)</code></pre>
+
+<h3>Formal</h3>
+
+<ul>
+  <li><code>formal/alu_equiv.sby</code>: <code>alu_x7 == alu_generic</code> for all op/A/B/cin.</li>
+  <li><code>formal/cpu_equiv.sby</code>: <code>tec30 == tec30_ref</code> cycle-accurate (k-induction depth 16) against a shared behavioural memory, using the <code>dbg_*</code> state ports.</li>
+  <li>Both use <code>sim/stubs.sv</code> as the ground-truth primitive semantics.</li>
+</ul>
+
+<p><code>tb_cpu</code> loads <code>prog.hex</code>/<code>far.hex</code> relative to cwd &mdash; the Makefile <code>cd tb</code>s first.</p>
+
+<hr>
+
+<h2>10. Gotcha checklist</h2>
+
+<ol>
+  <li><strong>Never encode two immediates</strong> in one ALU op: <code>opcode[7:6]==11</code> becomes a branch/<code>LD</code>/<code>ST</code>.</li>
+  <li><code>sub</code>/<code>cmp</code> are SBC &mdash; <strong>set carry first</strong>; <code>add</code>-as-load-immediate needs <strong>carry clear</strong>.</li>
+  <li><code>jle</code> is <strong><code>Z||C</code></strong>, not a relational compare; relations are synthesized.</li>
+  <li>Only ALU-class ops change flags; <code>LD/ST/JLE/JAL</code> preserve them. <code>ret</code> clears C and sets Z.</li>
+  <li>Direct branch = 2 cycles, no taken penalty. DBUS read = 2 cycles (two-phase). Indirect/memory ops dominate CPI.</li>
+  <li>Reset runs at <code>0x0000</code>; memory supplies a trampoline to <code>0x0200</code>.</li>
+  <li><code>JAL dst</code> uses <code>pg0[dst]</code>/<code>pg0[dst+1]</code>; <code>dst=0xFF</code> wraps. Use <code>lr</code> (<code>0x01/0x02</code>).</li>
+  <li>Indirect pointer = <code>pg0[src1]</code> (page) : <code>pg0[src2]</code> (addr).</li>
+  <li>Page <code>0xFF</code> is MMIO, never RAM; <code>0xFF00</code> read pops RX.</li>
+  <li>SDCC: always pass <code>-o</code>; don't rely on <code>--ram-size</code> doing anything yet; avoid initialized globals and <code>return &lt;struct lvalue&gt;</code>; watch the 142-byte frame budget; self-recursion only.</li>
+  <li>Port symlink mtime gotcha: <code>touch sdcc/src/tec30/*.c</code> or delete <code>.o</code>/<code>port.a</code> before rebuilding.</li>
+  <li><code>astec30</code> resolves <code>rt/</code> relative to its own path; keep them together.</li>
+  <li>Two divergent docs to trust carefully: <code>asm.md</code> is stale on FSX (implemented) and long helpers (present); <code>AGENTS.md</code> is the more current narrative.</li>
+</ol>
+
+<hr>
+
+<p><small>TEC30 Developer Reference &mdash; generated from the RTL, assembler, SDCC port sources and test harnesses in the TEC30 repository. Cycle counts are derived from the RTL and assume the stock single-cycle memories with the two-phase DBUS read; they are not hardware benchmarks. Scratch reference document.</small></p>
+
+</body>
+</html>
