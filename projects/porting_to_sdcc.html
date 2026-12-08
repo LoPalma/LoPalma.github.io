@@ -1,0 +1,1108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>How to port architectures to SDCC</title>
+<style>
+        body {
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 24px 32px 48px;
+            line-height: 1.55;
+            box-sizing: border-box;
+        }
+
+        h1 {
+            margin: 0.6em 0 0.8em;
+        }
+
+        h2 {
+            margin: 1.6em 0 0.7em;
+            padding-bottom: 0.25em;
+            border-bottom: 1px solid #ddd;
+        }
+
+        h3 {
+            margin: 1.35em 0 0.55em;
+        }
+
+        p {
+            margin: 0 0 1em;
+        }
+
+        ul,
+        ol {
+            margin: 0.35em 0 1.25em;
+            padding-left: 2em;
+        }
+
+        li {
+            margin: 0.35em 0;
+        }
+
+        pre {
+            overflow-x: auto;
+            padding: 1em 1.25em;
+            line-height: 1.45;
+        }
+    </style>
+</head>
+<body>
+    <p align="right">
+        <a href="https://lopalma.github.io/">lopalma.github.io</a>
+    </p>
+
+    <h1>Insane guy's guide on how to port SDCC without going insane</h1>
+
+    <h2>A small introduction</h2>
+    <p>
+        If you checked out <a href="../blogposts/26-9-9.html">my blog</a> you'd know I have ported my own custom CPU architecture
+        to SDCC (Small Device C Compiler). SDCC is a great target for every CPU architecture you might want to have a C compiler for,
+        as its internals are pretty simple compared to LLVM (and especially compared to GCC). Since I was about to <code>rm -rf /</code> myself trying
+        to understand how to add a port, here is every single bit of knowledge I extracted from it, ready for use, and delivered with an
+        unholy amount of self-roasts along the way. Once again CSS disclaimer, I didn't write it. Enjoy.
+        <br><i>Every line reference refers to my specific edits, so they might be off. My code is not yet public, so once it is public, you can cross-reference everything.</i>
+    </p>
+
+    <h2>0. The mental model</h2>
+    <p>
+        SDCC is one machine-independent compiler core plus N backends ("ports").
+        The front end parses C and lowers it to a single flat list of three-address instructions called "iCode".
+        Everything after that is deliberately dumb and target-agnostic: basic blocks, data flow, liveness, optimisations.
+        Then exactly two port hooks matter:
+    </p>
+
+    <ul>
+<li>
+<code>port-&gt;assignRegisters(ebbi)</code>: turn iTemps into registers/memory</li>
+        <li>
+<code>port-&gt;genCode(...)</code>: walk the iCode chain and emit assembly text lines.</li>
+    </ul>
+<p>
+        Then a shared peephole pass rewrites your text lines, and shared "glue" dumps all memory segments and
+        your code to one assembly file. Your port's assembler/linker (here: astec30) takes over from there.
+        The key insight for TEC30: it does not use SDCC's generic register allocator at all.
+        It implements assignRegisters itself, rebuilds the function into a linear chain,
+        does its own linear-scan allocation, and emits byte-serial code.
+        You can easily avoid this (and I strongly recommend you do, to preserve your mental health) if your CPU has a conventional register file. If you were 
+        brave enough to instead have an architecture so weird you need to write your own allocation, then you're already
+        insane enough to ignore my warning.
+    </p>
+
+    <h2>1. The compile pipeline</h2>
+
+    <p>Entry is <code>main()</code> in <code>sdcc/src/SDCCmain.c</code>:</p>
+
+    <ul>
+<li>
+<code>_findPort()</code> / <code>_findProcessor()</code> pick the <code>PORT</code> from
+        <code>_ports[]</code> (<code>SDCCmain.c</code> ~361; the TEC30 patch inserts
+        <code>&amp;tec30_port</code>).</li>
+        <li>
+<code>port-&gt;init()</code> then <code>setDefaultOptions()</code>, <code>parseCmdLine()</code>,
+        <code>port-&gt;finaliseOptions()</code>.</li>
+        <li>
+<code>preProcess()</code>, <code>initSymt()</code>, <code>initiCode()</code>,
+        <code>initCSupport()</code>, <code>initBuiltIns()</code>, <code>initPeepHole()</code>.</li>
+        <li>
+<code>yyparse()</code> parses the translation unit (<code>SDCC.y</code>). The grammar builds an
+        AST, decorates types, and at the end calls <code>eval2icode</code>.</li>
+        <li>
+<code>port-&gt;general.do_glue()</code> runs (<code>SDCCmain.c:2904</code>), i.e.
+        <code>tec30_glue</code> → shared <code>glue()</code> → strip 8051 banners.</li>
+        <li>Then <code>assemble()</code>/<code>linkEdit()</code>. TEC30 is normally invoked with
+        <code>-S</code> and has no external assembler configured, so it just emits a <code>.asm</code>
+        file.</li>
+    </ul>
+<p>For a function body the path to machine code is:</p>
+
+    <pre><code>SDCC.y parse
+  -&gt; decorateType/resolveSymbols (SDCCast.c)
+  -&gt; iCodeFromAst            (SDCCicode.c:4854)   AST -&gt; iCode list
+  -&gt; eBBlockFromiCode        (SDCCopt.c:3361)     iCode -&gt; basic blocks + optimise
+       iCodeBreakDown        (SDCCBBlock.c:569)
+       computeControlFlow / createLoopRegions / computeDataFlow
+       killDeadCode / cseAllBlocks / loopOptimizations ...
+       recomputeLiveRanges   (SDCClrange.c:920)   assigns ic-&gt;seq, liveFrom/liveTo
+  -&gt; port-&gt;assignRegisters   (SDCCopt.c:3666)
+       tec30_assignRegisters (ralloc.c:366)
+         iCodeFromeBBlock -&gt; iCodeLabelOptimize (one linear chain)
+         tec30_alloc_liveranges
+         tec30_genCode       (gen.c:4544)
+           tec30_geniCode    (gen.c:4191)         per-op emission
+           peepHole          (SDCCpeeph.c:3819)
+           printLine -&gt; codeOutBuf
+  -&gt; glue()                  (SDCCglue.c:2279)    dump data + code, strip, write .asm
+  -&gt; astec30                                      assemble to boot image / FSX</code></pre>
+
+    <p>
+    Important: <code>ic-&gt;seq</code> (used by live ranges) is assigned in
+    <code>SDCClrange.c:59-77</code> by <code>sequenceiCode</code>, <strong>not</strong> at iCode creation.
+    <code>ic-&gt;key</code> is assigned at creation (<code>newiCode</code>, <code>SDCCicode.c:605</code>) and
+    reset per function (<code>geniCodeFunctionBody</code>, <code>SDCCicode.c:3892-3895</code>).
+    <code>iTemp</code>s are also renumbered per function.
+</p>
+
+    <h2>2. The core data structures</h2>
+
+    <p>
+    A doctor goes to the psych ward. He enters a room: sees a man riding on the back of a bunny,
+    who yells "VROOOOM" and acts as if the bunny was a motorbike.
+    The doctor is shocked, he's never seen anything this weird.
+    So he moves onto the next cell, thinking: "I ain't dealing with that".
+    In the next cell, the same exact thing happens: a man is riding a bunny as if it were a bike, 
+    this time, even making horn noises.
+    The doctor continues room after room, until in the last cell, he finds a man and a bunny, 
+    separated, and sitting calmly. <br>
+    He sighs: "Ah, finally! Everyone else is riding their bunnies as if they were bikes!"<br>
+    The man replies: "Oh no, they're gone already?" then immediately starts riding his rabbit.
+</p>
+    <p>
+    You are about to feel like the doctor in the first half of the joke, but bear with me, you can do it.
+</p>
+
+    <h3>2.1 Types: <code>sym_link</code>
+</h3>
+
+    <p>
+        A type is a linked chain (<code>SDCCsymt.h</code>). A <strong>specifier</strong> link answers "what is
+        it" (<code>SPEC_NOUN</code>: <code>V_INT</code>, <code>V_CHAR</code>, <code>V_STRUCT</code>, ...), a
+        <strong>declarator</strong> link answers "how is it used" (<code>DCL_TYPE</code>: <code>POINTER</code>,
+        <code>ARRAY</code>, <code>FUNCTION</code>, ...). <code>getSize()</code>
+        (<code>SDCCsymt.c:1143</code>) walks the chain to bytes. The port's <code>PORT.s</code> sizes
+        (<code>main.c:219</code>) drive <code>intsize</code>, <code>char_size</code>, etc.
+    </p>
+
+    <h3>2.2 Symbols</h3>
+
+    <p><code>struct symbol</code> (<code>SDCCsymt.h:289</code>) is the workhorse. Fields you will touch from a backend:</p>
+
+    <ul>
+<li>
+<code>name</code>, <code>rname</code>: source name vs emitted name.</li>
+        <li>
+<code>type</code>, <code>etype</code>.</li>
+        <li>
+<code>level</code>, <code>isitmp</code>, <code>_isparm</code>, <code>islbl</code>,
+        <code>isstrlit</code>, <code>onStack</code>, <code>stack</code>.</li>
+        <li>
+<code>nRegs</code>, <code>regs[8]</code> (<code>struct reg_info *</code>): where a temporary
+        was allocated. TEC30 sets <code>regs[b]</code> directly and never sets <code>nRegs</code>; its code
+        reads <code>sym-&gt;regs[b]-&gt;name</code>.</li>
+        <li>
+<code>liveFrom</code> / <code>liveTo</code>: sequence range from liveness
+        (<code>SDCClrange.c:148</code>).</li>
+        <li>
+<code>isspilt</code>, <code>usl.spillLoc</code>, <code>reqv</code>, <code>remat</code>:
+        generic allocator/spill machinery (TEC30 mostly ignores it).</li>
+        <li>
+<code>defs</code>, <code>uses</code>, <code>clashes</code>: bit vectors of iCode keys.</li>
+    </ul>
+<p>
+The machine-independent <code>getSize(sym-&gt;type)</code> and <code>operandType(op)</code> are what your
+codegen should use; never hardcode <code>INTSIZE</code>.
+</p>
+
+    <h3>2.3 Operands</h3>
+
+<p>
+An iCode operand (<code>SDCCicode.h:72</code>) is a tagged union with three variants
+(<code>OPTYPE</code>): <code>SYMBOL</code>, <code>VALUE</code> (literal), <code>TYPE</code> (cast
+target). It also carries flags that matter enormously:
+</p>
+
+    <ul>
+<li>
+<code>isaddr</code>: this operand denotes an lvalue/address, not a value.</li>
+        <li>
+<code>aggr2ptr</code>: aggregate-decay bookkeeping.</li>
+        <li>
+<code>isLiteral</code>, <code>isGlobal</code>, <code>isPtr</code>, <code>isGptr</code>,
+        <code>isvolatile</code>, <code>isParm</code>.</li>
+        <li>
+<code>key</code>: stable identity for liveness (<code>operand-&gt;key</code>).</li>
+        <li>
+<code>usesDefs</code>: which definitions this use refers to.</li>
+    </ul>
+<p>
+Macros: <code>IS_ITEMP(op)</code> (compiler temporary), <code>IS_TRUE_SYMOP(op)</code> (real symbol,
+not temp), <code>IS_OP_LITERAL(op)</code>, <code>OP_SYMBOL</code>, <code>OP_VALUE_CONST</code>,
+<code>OP_LIVEFROM</code>, <code>OP_LIVETO</code>.
+</p>
+
+<p>
+The pointer representation is the subtle part: <code>operandFromSymbol</code>
+(<code>SDCCicode.c:1741</code>) sets <code>isaddr=1</code> for lvalues;
+<code>geniCodeAddressOf</code>/<code>geniCodeDerefPtr</code> (<code>SDCCicode.c:2931</code>,
+<code>3020</code>) flip <code>isaddr</code> to encode "address of" vs "value at". This is why
+<code>POINTER_SET(ic)</code> and <code>POINTER_GET(ic)</code> test <code>isaddr</code>
+(<code>SDCCicode.h:253</code>, <code>257</code>). In a memory-memory machine like TEC30 this maps
+almost directly onto the <code>mov [hi,lo], cell</code> / <code>mov cell, [hi,lo]</code> forms.
+</p>
+
+    <h3>2.4 iCode</h3>
+
+<p><code>struct iCode</code> (<code>SDCCicode.h:134</code>). The essentials:</p>
+
+    <ul>
+<li>
+<code>op</code>: the operation. Values come from the grammar tokens in
+        <code>SDCCy.h</code> (e.g. <code>CALL=374</code>, <code>IFX=355</code>) <em>or</em> are plain
+        character codes <code>'='</code>, <code>'+'</code>, <code>'-'</code>, <code>'&lt;'</code>,
+        <code>'&amp;'</code>, etc.</li>
+        <li>
+<code>next</code>/<code>prev</code>: the linear chain.</li>
+        <li>
+<code>left</code>, <code>right</code>, <code>result</code>: operands
+        (<code>IC_LEFT</code>, <code>IC_RIGHT</code>, <code>IC_RESULT</code>).</li>
+        <li>
+<code>label</code> / <code>IC_TRUE</code> / <code>IC_FALSE</code>: branches and labels.</li>
+        <li>
+<code>seq</code>: sequence number within the function (liveness).</li>
+        <li>
+<code>key</code>: unique creation key.</li>
+        <li>
+<code>depth</code>, <code>block</code>, <code>level</code>, <code>filename</code>,
+        <code>lineno</code>.</li>
+        <li>
+<code>parmBytes</code>: for CALL/PCALL, stack bytes to drop.</li>
+        <li>
+<code>rUsed</code>, <code>rMask</code>, <code>rSurv</code>, <code>rlive</code>:
+        register/liveness bit vectors filled by the generic passes.</li>
+    </ul>
+<p>
+<code>newiCode(op,left,right)</code> (<code>SDCCicode.c:605</code>) allocates and assigns
+<code>key</code>, <code>seqPoint</code>, <code>filename</code>, <code>lineno</code>,
+<code>block</code>, <code>level</code>. <code>newiCodeCondition</code> builds IFX with true/false
+labels. <code>newiCodeLabelGoto</code> builds LABEL/GOTO.
+</p>
+
+<p>
+The op table <code>codeTable[]</code> (<code>SDCCicode.c:81</code>) is only for printing/debugging
+(<code>piCode</code>); semantics live in <code>SDCCicode.c</code> and in each port.
+</p>
+
+    <h3>2.5 Basic blocks</h3>
+
+<p>
+<code>eBBlock</code> and <code>ebbIndex</code> are in <code>SDCCBBlock.h:31</code> and <code>:74</code>.
+<code>iCodeBreakDown</code> (<code>SDCCBBlock.c:569</code>) cuts the chain into blocks at
+labels/branches and merges; <code>iCodeFromeBBlock</code> (<code>SDCCBBlock.c:773</code>) flattens
+them back. The generic optimisation passes work over <code>ebbi-&gt;bbOrder</code>. TEC30's allocator
+calls <code>iCodeFromeBBlock</code> + <code>iCodeLabelOptimize</code> to get a single chain again
+(<code>ralloc.c:376</code>) because its generator wants one linear walk: a legitimate shortcut
+for a simple backend.
+</p>
+
+    <h3>2.6 Assembly lines</h3>
+
+<p>
+Codegen does not print directly. It appends <code>lineNode</code>s (<code>SDCCgen.h</code>) to
+<code>genLine.lineHead</code> via <code>emitcode()</code>/<code>emit_raw()</code>
+(<code>SDCCgen.c:90</code>, <code>174</code>). Each node has <code>line</code>, <code>ic</code>
+(back-pointer to the iCode that produced it), and flags <code>isComment</code>,
+<code>isLabel</code>, <code>isInline</code>, <code>isDebug</code>. <code>printLine</code>
+(<code>SDCCgen.c:297</code>) renders them (tabs before instructions, none before labels/comments).
+This line list is what the peephole pass rewrites.
+</p>
+
+    <h3>2.7 The <code>PORT</code> struct</h3>
+
+<p><code>sdcc/src/port.h:119</code>. A port is a giant designated initialiser. The fields that actually matter:</p>
+
+    <ul>
+<li>
+<code>id</code>, <code>target</code>, <code>target_name</code>.</li>
+        <li>
+<code>general.do_glue</code>, <code>glue_up_main</code>, <code>supported_models</code>.</li>
+        <li>
+<code>s.*</code>: type sizes.</li>
+        <li>
+<code>mem.*</code>: segment names, <code>default_local_map</code>/<code>default_globl_map</code>,
+        <code>code_ro</code>, <code>unified_code_data</code> (TEC30 addition).</li>
+        <li>
+<code>stack.*</code>: growth direction and overheads.</li>
+        <li>
+<code>fun_prefix</code>: prefix for function/parameter names (TEC30 uses <code>""</code>; see
+        the gotcha).</li>
+        <li>
+<code>unqualified_pointer</code>, <code>keywords</code>.</li>
+        <li>
+<code>peep.default_rules</code>, <code>getSize</code>, <code>notUsed</code>, <code>canAssign</code>,
+        etc.</li>
+        <li>
+<code>init</code>, <code>parseOption</code>, <code>setDefaultOptions</code>,
+        <code>finaliseOptions</code>.</li>
+        <li>
+<code>assignRegisters</code>, <code>reset_regparms</code>, <code>reg_parm</code>,
+        <code>num_regs</code>.</li>
+        <li>
+<code>hasNativeMulFor</code>, <code>support.shift</code>.</li>
+        <li>
+<code>magic = PORT_MAGIC</code>.</li>
+    </ul>
+<h2>3. iCode lowering: how C becomes iCode</h2>
+
+<p>
+All of this is in <code>SDCCicode.c</code>; the AST dispatcher is <code>ast2iCode</code>
+(<code>SDCCicode.c:4450</code>). The important transformations:
+</p>
+
+    <h3>Assignment</h3>
+
+<p><code>geniCodeAssign</code> (<code>SDCCicode.c:3420</code>):</p>
+
+    <ul>
+<li>For a non-volatile global lvalue it first makes an SSA-ish temp: <code>temp = right; left = temp</code>,
+        then a second assignment <code>left = temp</code>. For locals it often emits just <code>left = right</code>.</li>
+        <li>
+<strong>A plain assignment iCode uses only the right operand</strong>:
+        <code>newiCode('=', NULL, right); IC_RESULT = left</code>. This trips up new port authors. TEC30's
+        <code>tec30_gen_assign</code> (<code>gen.c:2100</code>) reads exactly <code>IC_RIGHT</code> as the
+        source and <code>IC_RESULT</code> as the destination, and handles <code>CAST</code> the same way.</li>
+        <li>Pointer stores are ordinary <code>'='</code> with <code>isaddr</code> result; detect with
+        <code>POINTER_SET(ic)</code>.</li>
+    </ul>
+<h3>Binary arithmetic</h3>
+
+<p>
+<code>geniCodeAdd</code>/<code>geniCodeSubtract</code>/<code>geniCodeMultiply</code>/<code>geniCodeDivision</code>/<code>geniCodeModulus</code>
+(<code>SDCCicode.c:2442</code>, <code>2396</code>, <code>2203</code>, <code>2275</code>,
+<code>2337</code>). They lower pointer arithmetic (multiply index by element size), decide on helper
+calls (<code>*</code>, <code>/</code>, <code>%</code> are typically supported only through runtime
+helpers; the port's <code>hasNativeMulFor</code> vetoes helper conversion for constant power-of-two),
+and emit <code>'*'</code>, <code>'/'</code>, <code>'%'</code>, <code>'+'</code>, <code>'-'</code>.
+</p>
+
+    <h3>Comparisons and logic</h3>
+
+<p>
+<code>geniCodeLogic</code> (<code>SDCCicode.c:3143</code>) emits <code>EQ_OP</code>,
+<code>NE_OP</code>, <code>'&lt;'</code>, <code>'&gt;'</code>, <code>LE_OP</code>,
+<code>GE_OP</code> (note <code>LE_OP</code>/<code>GE_OP</code> are explicit tokens: never rely
+on <code>'&lt;='</code>/<code>'&gt;='</code> multi-char constants). <code>&amp;&amp;</code>/<code>||</code>
+are lowered by <code>geniCodeLogicAndOr</code> (<code>3237</code>) into branches + boolean temps,
+never a single op.
+</p>
+
+    <h3>
+<code>if</code>, loops, <code>switch</code>
+</h3>
+
+<p>
+<code>geniCodeIfx</code> (<code>SDCCicode.c:3963</code>): evaluates the condition to an operand, builds
+<code>IFX</code> with <code>trueLabel</code>/<code>falseLabel</code>, then emits the body.
+<code>while</code>/<code>for</code>/<code>do</code> are desugared to labels+gotos before this
+(<code>createFor</code>/<code>createWhile</code> in <code>SDCCast.c</code>); <code>switch</code> may
+become a <code>JUMPTABLE</code> (<code>geniCodeJumpTable</code>, <code>SDCCicode.c:4019</code>).
+</p>
+
+    <h3>Calls and parameters</h3>
+
+<p><code>geniCodeCall</code> (<code>SDCCicode.c:3697</code>) is the most important for a backend:</p>
+
+    <ul>
+<li>
+<code>geniCodeSEParms</code> (<code>SDCCicode.c:3496</code>) evaluates argument expressions first
+        (to fix side-effect ordering).</li>
+        <li>
+<code>geniCodeParms</code> (<code>SDCCicode.c:3528</code>) decides per argument: <strong>SEND</strong>
+        (register parameter), <strong>IPUSH</strong> (stack push), or <strong>assignment into the callee's
+        parameter cell</strong>. The decision is <code>options.stackAuto || IFFUNC_ISREENT(ftype)</code>
+        → push; otherwise if <code>IS_REGPARM</code> → SEND; else → assign to
+        <code>FUNC_ARGS</code> symbol (the PARM cell).</li>
+        <li>The actual call is <code>CALL</code> for a direct target, <code>PCALL</code> for a pointer/indirect
+        target. <code>ic-&gt;parmBytes</code> is the stack bytes to drop.</li>
+        <li>The result is a fresh iTemp (<code>IC_RESULT</code>).</li>
+    </ul>
+<p>
+TEC30 chooses the "assign into parameter cells" path for non-reentrant calls by setting
+<code>options.noOverlay = 1</code> and never marking args <code>IS_REGPARM</code>
+(<code>tec30_reg_parm</code> returns 0, <code>main.c:181</code>). This is the classic MCS-51 static-PARM
+model, and it makes the callee's parameters look like ordinary named cells
+<code>_func_PARM_n</code>. For reentrant functions it pushes (IPUSH) and uses a frame pointer.
+</p>
+
+    <h3>Function body, return, labels</h3>
+
+<p>
+<code>geniCodeFunctionBody</code> (<code>SDCCicode.c:3882</code>) emits <code>entryLabel:</code>, the
+<code>FUNCTION</code> iCode, any register RECEIVE iCodes, the body, <code>returnLabel:</code>, and
+<code>ENDFUNCTION</code>. A <code>return expr</code> is <code>RETURN</code> with <code>left = expr</code>
+(<code>geniCodeReturn</code>, <code>SDCCicode.c:3939</code>). TEC30's <code>RETURN</code> handler copies
+the value into the ABI return cells and emits <code>ret</code> (<code>gen.c:2350</code>);
+<code>ENDFUNCTION</code> emits an epilogue only if control can still fall through
+(<code>gen.c:4288</code>).
+</p>
+
+    <h3>Casts, bitfields, addresses</h3>
+
+    <p>
+        <code>CAST</code> is its own op (TEC30 handles it like an assignment, <code>gen.c:4258</code>).
+        Bitfield access is lowered to shifts/masks (<code>GETABIT</code>/<code>GETBYTE</code>, plus ordinary
+        ops); aggregate copies become <code>__memcpy</code> calls. <code>ADDRESS_OF</code> and
+        <code>GET_VALUE_AT_ADDRESS</code> are the pointer pair.
+    </p>
+
+    <h2>4. The middle end and liveness (what you get for free)</h2>
+
+    <p>
+        This is the "section of good news" for you. Enjoy it. There hasn't been much to celebrate until now, ha!<br><i>The next section is pretty harsh, so prepare yourself.</i>
+    </p>
+
+<p>
+<code>eBBlockFromiCode</code> (<code>SDCCopt.c:3361-3668</code>) is the big machine-independent
+optimiser. For a port author the main outputs are:
+</p>
+
+<ul>
+<li>
+<strong>Control flow / loops / data flow</strong>: <code>computeControlFlow</code>,
+<code>createLoopRegions</code>, <code>computeDataFlow</code>.</li>
+<li>
+<strong>Dead code, CSE, loop optimisation, cast folding, width optimisation</strong>:
+<code>killDeadCode</code>, <code>cseAllBlocks</code>, <code>loopOptimizations</code>,
+<code>optimizeCastCast</code>, <code>optimizeOpWidth</code>, <code>optimizeFinalCast</code>.</li>
+<li>
+<strong><code>convertToFcall</code></strong> (<code>SDCCopt.c:1251</code>): rewrites operations
+that need a support routine into real CALLs to library functions. This is why a port that does not
+implement <code>*</code>/<code>/</code>/<code>%</code> still works: it just calls
+<code>_mulint</code> etc.</li>
+<li>
+<strong>Liveness</strong>: <code>recomputeLiveRanges</code> (<code>SDCClrange.c:920</code>) assigns
+<code>ic-&gt;seq</code> and sets each symbol's <code>liveFrom</code>/<code>liveTo</code>. The algorithm is
+standard backward liveness over blocks, then <code>markLiveRanges</code> (<code>SDCClrange.c:148</code>)
+widens ranges to cover every iCode where the value is live. These are exactly the ranges TEC30's
+allocator consumes.</li>
+</ul>
+<p>
+    Then <code>port-&gt;assignRegisters(ebbi)</code> is called (<code>SDCCopt.c:3666</code>). That is the
+    handoff point. Nothing about your ISA exists above this line.
+</p>
+
+<h2>5. The port contract in practice</h2>
+
+<h3>5.1 Registration</h3>
+
+<p><code>compiler/sdcc-tec30/registration.patch</code> is a small, instructive patch against upstream:</p>
+
+<ul>
+<li>
+<code>configure.ac</code>: <code>AC_DO_PORT(tec30, tec30, TEC30, ...)</code> and
+<code>AC_CONFIG_FILES([src/tec30/Makefile])</code>.</li>
+<li>
+<code>Makefile.common.in</code>: <code>OPT_DISABLE_TEC30</code>.</li>
+<li>
+<code>sdccconf_in.h</code>: <code>#undef OPT_DISABLE_TEC30</code>.</li>
+<li>
+<code>SDCCmain.c</code>: add <code>&amp;tec30_port</code> to <code>_ports[]</code>.</li>
+<li>
+<code>port.h</code>: add <code>TARGET_ID_TEC30</code>, <code>TARGET_IS_TEC30</code>,
+<code>extern PORT tec30_port</code>, and the new <code>mem.unified_code_data</code> flag.</li>
+<li>
+<code>SDCCsymt.c</code> / <code>SDCCast.c</code>: when <code>port-&gt;mem.unified_code_data</code>,
+map <code>__code</code> pointers to ordinary <code>POINTER</code> instead of <code>CPOINTER</code>
+(three tiny hunks). This is how TEC30 makes string literals assign to plain <code>char *</code>.</li>
+</ul>
+<p>
+<code>setup.sh</code> applies that patch, symlinks the port sources into <code>sdcc/src/tec30/</code>,
+and runs <code>autoconf</code>. This is the minimal way to add a backend without touching the core.
+</p>
+
+<h3>5.2 <code>main.c</code>
+</h3>
+
+<p>TEC30's <code>main.c</code> is the template. Highlights and <em>why</em>:</p>
+
+<ul>
+<li>
+<code>tec30_set_default_options</code> sets <code>options.noOverlay = 1</code>
+(<code>main.c:189</code>): non-reentrant params/locals must be unique DSEG cells, not an overlay
+segment, because the port emits no OVR area support.</li>
+<li>
+<code>tec30_finalise_options</code> sets both default maps to <code>data</code>
+(<code>main.c:197</code>).</li>
+<li>
+<code>tec30_init</code> registers <code>asm_asxxxx_mapping</code> (<code>main.c:204</code>) so the
+shared glue's <code>tfprintf</code> formatting works; the port then strips the resulting
+<code>.area</code>/<code>.globl</code> banners.</li>
+<li>
+<code>tec30_parse_option</code> handles <code>--ram-size</code>, <code>--int16</code>,
+<code>--int32</code> (<code>main.c:152</code>).</li>
+<li>
+<code>tec30_has_native_mul</code> (<code>main.c:40</code>) returns true for <code>*</code>/<code>/</code>
+by a power of two, preventing <code>convertToFcall</code> from replacing them, so <code>gen.c</code>
+can fold them into shifts.</li>
+<li>
+<code>tec30_reg_parm</code>/<code>reset_regparms</code> return "no register args"
+(<code>main.c:174-186</code>): the port does its own last-arg window.</li>
+<li>
+<code>support.shift = -1</code> (<code>main.c:286</code>) says the port handles all shift widths;
+<code>gen.c</code> lowers variable shifts itself.</li>
+</ul>
+<h3>5.3 The two-hook shape</h3>
+
+<pre><code>void tec30_assignRegisters (struct ebbIndex *ebbi)   // ralloc.c:366
+{
+    iCode *ic = iCodeLabelOptimize (iCodeFromeBBlock (ebbi-&gt;bbOrder, ebbi-&gt;count));
+    // reserve cells, allocate, then:
+    tec30_alloc_liveranges (ic);
+    tec30_genCode (ic);
+}</code></pre>
+
+<p>
+<code>tec30_genCode</code> (<code>gen.c:4544</code>) walks the chain, dispatches on <code>ic-&gt;op</code>
+(<code>tec30_geniCode</code>, <code>gen.c:4191</code>), then <code>peepHole</code>, then
+<code>printLine</code> into <code>codeOutBuf</code>. <code>codeOutBuf</code> is
+<code>&amp;code-&gt;oBuf</code>; <code>glue()</code> later dumps it (<code>SDCCglue.c:2615</code>).
+</p>
+
+
+<h2>6. Writing <code>gen.c</code> (the TEC30 patterns)</h2>
+
+<p>
+    This section has a lot of hands-on examples with what I personally did with SDCC.
+    It may be extremely useful OR extremely useless, since at this level, most of the choices I made were related to
+    the architecture I was porting (chances are, it will differ wildly from yours). 
+</p>
+
+
+<h3>6.1 Emission and line tracking</h3>
+
+<p>
+<code>tec30_emit</code> (<code>gen.c:767</code>) wraps <code>va_emitcode</code> and, crucially,
+maintains a <strong>carry-state model</strong> (<code>C_0</code>, <code>C_1</code>,
+<code>C_UNKNOWN</code>) so it can skip redundant carry clears. It also marks whether a fall-through
+epilogue is needed. Any new emission path must go through <code>tec30_emit</code> so this model stays
+correct. (This is a recurring lesson: if you emit via raw <code>emitcode</code>, the state model
+desynchronises and peephole/carry logic breaks.)
+</p>
+
+<h3>6.2 Operand classification helpers</h3>
+
+<p>TEC30 builds a tiny toolbox and reuses it everywhere:</p>
+
+<ul>
+<li>
+<code>tec30_sym_byte(sym,i)</code>: name of byte <code>i</code> (<code>sym+1</code>).</li>
+<li>
+<code>tec30_reg_byte(op,b)</code>: cell name if the byte is in a register
+(<code>gen.c:1849</code>).</li>
+<li>
+<code>tec30_byte_text(op,b,size,work,buf)</code>: render byte <code>b</code> as an asm token
+(<code>#imm</code> or a cell), zero/sign-extending narrow operands (<code>gen.c:1885</code>).</li>
+<li>
+<code>tec30_load_cell</code>, <code>tec30_emit_copy</code>, <code>tec30_sym_load</code>,
+<code>tec30_sym_store</code>: move bytes between operands, registers, stack, and static cells.</li>
+<li>
+<code>tec30_addr_text</code>: numeric zero-page cell text.</li>
+</ul>
+<p>
+Everything is <strong>byte-serial and big-endian</strong>: byte 0 is the most significant. Multi-byte
+values are chained through the carry flag from LSB to MSB.
+</p>
+
+<h3>6.3 Representative emitters</h3>
+
+<ul>
+<li>
+<strong>Binary</strong> (<code>gen.c:2211</code>): for <code>b = size-1 ... 0</code>, pick source
+tokens, use <code>add</code>/<code>sub</code>/<code>and</code>/<code>or</code>/<code>xor</code>, clear
+carry before the first <code>add</code>, set carry before the first <code>sub</code>, and store back
+to a symbol byte by byte.</li>
+<li>
+<strong>Assignment/cast</strong> (<code>gen.c:2100</code>): copy <code>IC_RIGHT</code> to
+<code>IC_RESULT</code>, handling <code>POINTER_SET</code> via <code>tec30_gen_pointer_write</code>.</li>
+<li>
+<strong>Return</strong> (<code>gen.c:2350</code>): copy bytes to cells 5.. (<code>ret_hi</code>/<code>ret_lo</code>/...),
+then <code>tec30_emit_ret</code> (<code>gen.c:1003</code>), which restores the link pair for non-leaf
+functions / tears down the reentrant frame.</li>
+<li>
+<strong>Call</strong> (<code>gen.c:3261</code>): optionally fold a constant
+<code>_mulint</code>/<code>_mod*</code> helper inline, spill live temps, <code>jal target</code>,
+restore, copy the return staging cells into the result. <strong>PCALL</strong>
+(<code>gen.c:3381</code>) computes the target into work cells 10/11 and does <code>jal [10,11]</code>;
+it must flush those cells first (a real bug that was fixed).</li>
+<li>
+<strong>IFX</strong> (<code>gen.c:3594</code>): handles a fused EQ/NE compare specially, literal
+conditions, and in-place testing of a dead single-definition condition temp; otherwise ORs the bytes
+into cell 12 to set Z and uses <code>jle</code>.</li>
+<li>
+<strong>Compare</strong> (<code>gen.c:3803</code>): unsigned compare is subtract and test carry;
+signed compare XORs <code>0x80</code> into the top bytes; EQ/NE is OR-of-XOR built in cells 12/13.</li>
+<li>
+<strong>Pointer read/write</strong> (<code>gen.c:2739</code>, <code>2783</code>): evaluate the
+pointer into work cells 10/11 and use the indirect <code>mov</code> forms, with an
+<code>ADDRESS_OF</code> peeking optimisation (<code>tec30_pending_addr</code>, <code>gen.c:2413</code>).</li>
+</ul>
+<h3>6.4 Why carry state matters</h3>
+
+<p>The TEC30 ALU is memory-memory with a single carry flag and no flags on <code>mov</code>/<code>LD</code>. So:</p>
+
+<ul>
+<li>A byte copy is <code>mov dst,src</code> (hardware LD, flags preserved).</li>
+<li>Comparisons use <code>cmp</code> = <code>SUB</code> with <code>no_wb</code>.</li>
+<li>Unconditional jumps are <code>tst 0,0,#0</code> (force Z=1) then <code>jle</code>.</li>
+<li>
+<code>ret</code> is <code>tst</code> + <code>jle [lr]</code> (and therefore clears carry, which is
+why a helper returning a flag must return via a raw <code>jle [1,2]</code>, not <code>ret</code>).</li>
+</ul>
+<p>
+The compiler tracks this so it can elide <code>tst</code> clears before an
+<code>or</code>/<code>and</code>/<code>xor</code>/<code>tst</code> (all overwrite Z and C), but not
+before <code>mov</code> (preserves them). The peephole rules encode the same fact.
+</p>
+
+<h2>7. Register allocation</h2>
+
+<p>Two very different worlds coexist in SDCC:</p>
+
+<ul>
+<li>
+<strong>Generic/port-provided allocators</strong> (e.g. the newer tree-decomposition allocator
+driven by <code>port-&gt;num_regs</code>, used by some targets). It works off
+<code>ic-&gt;rUsed</code>/<code>rMask</code>/<code>rSurv</code>, <code>sym-&gt;liveFrom/liveTo</code>,
+and calls back into reg-assignment.</li>
+<li>
+<strong>Hand-written backends</strong> (MCS-51, and TEC30) that implement
+<code>assignRegisters</code> themselves. TEC30 is the cleanest small example.</li>
+</ul>
+<p>TEC30's allocator (<code>ralloc.c:166</code>, <code>tec30_alloc_liveranges</code>):</p>
+
+<ol>
+<li>
+<strong>Collect temporaries</strong> and their definitions/sequence range by walking the function
+chain (<code>ralloc.c:186</code>). Skip <code>ENDFUNCTION</code>. Record call <code>seq</code>s.</li>
+<li>
+<strong>Compute intervals</strong> using SDCC's <code>liveFrom</code>/<code>liveTo</code>
+(<code>ralloc.c:230</code>) unioned with the observed chain range as a safety net. Flag
+<code>spans</code> if a call lies inside the interval.</li>
+<li>
+<strong>Coalesce copies</strong> (<code>ralloc.c:249</code>): for <code>dst = src</code> where both
+are iTemps, same size, single-definition, not live across a call, and <code>dst</code>'s def is this
+iCode, union them (union-find). Group members then share cells, so the copy becomes unnecessary.</li>
+<li>
+<strong>Group intervals</strong> (<code>ralloc.c:272</code>): one live interval per union-find root.</li>
+<li>
+<strong>Linear scan</strong> (<code>ralloc.c:290</code>): sort groups by start, first-fit over a
+32-bit free mask of cells <code>f0..f31</code>, free a group when its interval ends before the next
+start.</li>
+<li>
+<strong>Publish</strong> (<code>ralloc.c:343</code>): set
+<code>sym-&gt;regs[b] = &amp;tec30_regs[cell]</code> for every group member. Note it deliberately does
+<strong>not</strong> set <code>nRegs</code>; the backend reads <code>regs[]</code> directly.</li>
+</ol>
+<p>
+Reservations (<code>ralloc.c:377</code>): the incoming argument window <code>f8/f9</code> is always
+reserved; reentrant functions additionally reserve <code>f29/f30/f31</code> (carry save + frame
+address). Cells <code>0x30-0xDF</code> are outside the allocator and used for per-function link saves
+and spills (<code>gen.c:83</code>, <code>asm.md</code>).
+</p>
+
+<h3>Spilling</h3>
+
+<p>
+Because every function uses the same page-0 cells, a value live across a <code>jal</code> is clobbered
+by the callee. TEC30 finds those temporaries (<code>tec30_scan_liveness</code>, <code>gen.c:1189</code>)
+and, around each call, optionally saves/restores only the ones the callee can clobber. The clobber
+set is recorded per function (<code>tec30_record_clobbers</code>, <code>gen.c:1778</code>) and for
+runtime helpers via a hand-maintained mask (<code>tec30_helper_mask</code>, <code>gen.c:1723</code>);
+unknown/indirect callees use a full mask. This is "precise caller-save" and is where most of the
+toolchain's sophistication lives.
+</p>
+
+<h3>Parameters and returns</h3>
+
+<ul>
+<li>Non-reentrant: args are assigned into <code>_func_PARM_n</code> cells; the <strong>last</strong> arg
+(≤2 bytes) may instead go in the <code>f8/f9</code> window (<code>tec30_scan_regargs</code>,
+<code>tec30_setup_regargs</code>, <code>gen.c:556</code>, <code>616</code>), reserved from the
+allocator.</li>
+<li>Return values live in <code>ret_hi</code>/<code>ret_lo</code> = cells 5.. (<code>asm.md</code>). A
+return-only temp with a single definition and no intervening call can be <strong>fused</strong>
+directly into those cells, so the final copy disappears (<code>gen.c:44</code>,
+<code>gen.c:3355</code>).</li>
+<li>Reentrant: stack frame with <code>FP</code> in <code>0x30/0x31</code>, parameters at negative
+offsets, locals at positive; <code>__reentrant</code> and function-pointer calls use this.</li>
+</ul>
+<p>
+This is not SDCC's generic regalloc: it is a complete, small, self-contained ABI implementation.
+Copy this file as your starting point if your target is a memory-memory or accumulator machine.
+</p>
+
+<h2>8. The peephole optimizer</h2>
+
+<h3>8.1 Build path</h3>
+
+<p>
+<code>peeph.def</code> → (via <code>SDCCpeeph.awk</code>, <code>src/port.mk</code> rule) →
+<code>peeph.rul</code> → a C string array <code>_tec30_defaultRules</code> in
+<code>main.c:24</code> → passed as <code>port-&gt;peep.default_rules</code> →
+<code>initPeepHole</code> (<code>SDCCpeeph.c</code> ~3980) calls <code>readRules</code>.
+<code>SDCCpeeph.awk</code> is trivial: it comments out <code>//</code> lines and turns each other line
+into a quoted C string with <code>\n</code>. So the <code>.def</code> language is literally a
+line-based pattern DSL.
+</p>
+
+<h3>8.2 Rule language</h3>
+
+<p>A rule is:</p>
+
+<pre><code>replace [restart] {
+    &lt;match lines&gt;
+} by {
+    &lt;replacement lines&gt;
+} [if &lt;condition&gt;[, &lt;condition&gt;...]]</code></pre>
+
+<p>
+<code>%1</code>, <code>%2</code>, ... are wildcards bound by the match. Available test functions
+include <code>notUsed(reg)</code>, <code>notVolatile(reg)</code>,
+<code>canAssign(dst,src,exotic)</code>, <code>notUsedFrom(...)</code>,
+<code>getRegsRead/Written</code>-style helpers, label-reference helpers, etc. The engine
+(<code>peepHole</code>, <code>SDCCpeeph.c:3819</code>) iterates rules × lines, and on a match
+replaces and optionally restarts from the top. There is a 200000-application guard.
+</p>
+
+<h3>8.3 Port callbacks</h3>
+
+<p>TEC30 supplies three (<code>port.h:190-204</code>, wired in <code>main.c:278</code>):</p>
+
+<ul>
+<li>
+<code>getSize(line)</code>: bytes the instruction assembles to. TEC30 returns 8 for
+<code>ret</code> (it expands to two words) and 4 otherwise (<code>gen.c:4527</code>).</li>
+<li>
+<code>notUsed(what, endPl, head)</code>: conservative byte-cell liveness over the
+<em>emitted line list</em>, following control flow. It understands <code>jal</code>, <code>ret</code>,
+<code>jle</code>/labels, and treats indirect <code>mov</code> and unknown instructions as unsafe. It
+refuses to kill the reentrant frame pointer (<code>gen.c:4508</code>). This is what makes dead-copy and
+dead-move elimination safe.</li>
+<li>
+<code>canAssign(dst, src, exotic)</code>: whether <code>mov dst,src</code> is legal, i.e. at
+least one side is a zero-page cell (<code>gen.c:4537</code>).</li>
+</ul>
+<h3>8.4 What the TEC30 rules do</h3>
+
+<p><code>peeph.def</code> contains the whole optimisation story:</p>
+
+<ul>
+<li>Drop dead copies (<code>notUsed</code>) and self-copies.</li>
+<li>Drop a redundant <code>tst 0,0,#0</code> before an <code>or</code>/<code>and</code>/<code>xor</code>/<code>tst</code>
+(they overwrite Z and C). Deliberately <em>not</em> before <code>mov</code> (preserves flags) or before
+arithmetic/shifts/branches (consume flags).</li>
+<li>Forward a copy chain <code>A-&gt;B-&gt;C</code> to <code>A-&gt;C</code> and drop the dead
+intermediate; collapse <code>A-&gt;B-&gt;A</code> round trips.</li>
+<li>Forward an ALU result into an adjacent copy's destination (compute straight into <code>%4</code>
+instead of a temp), for every mnemonic.</li>
+</ul>
+<p>
+Because a cell-to-cell <code>mov</code> is the flag-preserving hardware LD, these rewrites never
+disturb carry. That is the central design constraint that makes a simple peephole safe here.
+</p>
+
+<h2>9. Glue and assembly output</h2>
+
+<p><code>glue()</code> (<code>SDCCglue.c:2279</code>) is shared by all ports. In order it:</p>
+
+<ol>
+<li>Emits data maps (<code>emitMaps</code>, <code>SDCCglue.c:2025</code>): <code>data</code>,
+<code>initialized</code>, overlays, idata, bit, pdata, xdata, code, etc., each into its own
+<code>dbuf</code>.</li>
+<li>Builds the output filename (<code>dstFileName + port-&gt;assembler.file_ext</code>; TEC30 has
+<code>file_ext == NULL</code>, so use <code>-o</code>).</li>
+<li>Writes initial comments, <code>!module</code>, <code>!fileprelude</code> (these <code>!</code>
+directives are the asxxxx mapping registered by <code>tec30_init</code>).</li>
+<li>Calls <code>port-&gt;genAssemblerStart</code> if present (TEC30 does not set it).</li>
+<li>Prints publics/externs.</li>
+<li>Dumps each data segment (<code>data-&gt;oBuf</code>, etc.) into the file.</li>
+<li>Writes static initialisation and the startup stub. If <code>port-&gt;genInitStartup</code> is set,
+it is called; TEC30 leaves it null, and <code>mainf</code> handling is the generic path.</li>
+<li>Finally dumps <code>code-&gt;oBuf</code> (<code>SDCCglue.c:2615</code>): this contains
+everything your <code>printLine</code> wrote.</li>
+</ol>
+<p>
+TEC30's <code>glue.c:71</code> then post-processes the file: <code>filter_line</code> drops blank
+lines, <code>;</code> comment lines, <code>.area ...</code> and <code>.globl ...</code> banners.
+Result: one flat assembly file for <code>astec30</code>. This is a pragmatic alternative to teaching
+the assembler all of asxxxx's directives.
+</p>
+
+<h2>10. Downstream: <code>astec30</code>, runtime, FSX, simulator</h2>
+
+<p>
+<code>compiler/astec30/astec30.c</code> is the port's assembler. Its <code>encode_line</code>
+(<code>astec30.c:793</code>) maps the textual mnemonics
+(<code>add/sub/and/or/xor/tst/cmp</code>, <code>asr/lsr/lsl/csl</code>, <code>mov</code>,
+<code>jal/jle</code>, <code>ret</code>) to the 32-bit big-endian instruction encoding. Note:
+</p>
+
+<ul>
+<li>
+<code>ret</code> expands to two words (<code>tst 0,0,#0</code> + <code>jle [lr]</code>).</li>
+<li>
+<code>mov</code> chooses the LD/ST/direct/indirect form based on operand shape; a bare cell-to-cell
+<code>mov</code> becomes an LD through the source cell's zero-page address (flag-preserving).</li>
+<li>Labels are resolved after a layout pass; <code>#&lt;label</code>/<code>#&gt;label</code> immediates
+are split into two 8-bit fields.</li>
+<li>Auto-includes referenced runtime helpers from <code>compiler/astec30/rt/</code>
+(<code>rt_file</code>, <code>astec30.c:1309</code>): arithmetic, shifts, float, memcpy, recursion
+snapshots.</li>
+<li>Emits flat images (<code>dum</code>/<code>hex</code>/<code>bin</code>) or the relocatable
+<strong>FSX</strong> format (<code>write_fsx</code>, <code>astec30.c:1169</code>) with a big-endian
+header and a relocation table.</li>
+</ul>
+<p>
+<code>compiler/astec30/sim.py</code> is a tiny interpreter for <code>.dum</code>/<code>.fsx</code>;
+<code>make test_astec30</code> exercises the assembler and relocations; <code>make sim_c</code> runs
+the real RTL on a compiled C image. Importantly, <code>sim.py</code> is <em>not</em> cross-checked
+against the RTL: <code>make sim_c</code> is the ground truth.
+</p>
+
+<p>
+This split (SDCC backend emits text → custom assembler emits image) is exactly how you avoid
+implementing SDCC's asxxxx/linker world for a simple target.
+</p>
+
+<h2>11. Debugging playbook</h2>
+
+<ul>
+    <li>
+        <code>TEC30_DBG=1</code>: <code>tec30_geniCode</code> prints each iCode to stderr as it is
+        generated (<code>gen.c:4196</code>). Fast way to see what the optimiser handed you.
+    </li>
+    <li>
+        <code>sdcc --dump-i-code</code>: dumps the iCode chain / eBBlock dumps to files at several
+        pass boundaries (<code>options.dump_i_code</code>).
+    </li>
+    <li>
+        <code>sdcc --i-code-in-asm</code> (<code>options.iCodeInAsm</code>):
+        <code>tec30_genCode</code> emits each iCode as a <code>; ic ...</code> comment in the assembly
+        (<code>gen.c:4555</code>). Correlate source line → iCode → emitted asm.
+    </li>
+    <li>
+        <code>TEC30_NOPEEP=1</code>: skip <code>peepHole</code> (<code>gen.c:4580</code>), to see
+        raw codegen.
+    </li>
+    <li>
+        <code>TEC30_FRAME_BASE</code> / <code>TEC30_FRAME_LIMIT</code>: move the page-0 frame
+        region (<code>gen.c:95</code>), used to build runtime helpers in a disjoint region.
+    </li>
+    <li>
+        <code>--fverbose-asm</code> / <code>D(x)</code> macros, <code>printILine</code> /
+        <code>piCode</code> (<code>SDCCicode.c:535</code>).
+    </li>
+    <li>
+        <code>DEBUG_ICODE_TRACKING</code>: <code>printLine</code> annotates blocks/seq
+        (<code>SDCCgen.c:300</code>).
+    </li>
+    <li>
+        The <code>getRegName</code> trap: TEC30 never sets <code>nRegs</code>, so
+        <code>printOperand</code> does not call <code>port-&gt;getRegName</code> (which is unset). If you set
+        <code>nRegs</code>, you must provide <code>getRegName</code> or debug printing will crash.
+    </li>
+</ul>
+
+<h2>12. Hard-won gotchas (from this repo)</h2>
+
+<p>These are the ones that cost real time:</p>
+
+<ol>
+    <li>
+        <strong><code>fun_prefix</code> vs PARM names.</strong> SDCC names the definition-side parameter
+        with <code>port-&gt;fun_prefix + name</code>, while call sites use <code>'_' + name</code>. TEC30 uses
+        <code>fun_prefix = ""</code>, so <code>tec30_gen_function</code> rewrites every definition-side
+        parameter's <code>rname</code> to <code>_func_PARM_n</code> (<code>gen.c:650</code>). Without this,
+        caller and callee disagree on the PARM area.
+    </li>
+    <li>
+        <strong>Assignment iCodes carry only the right operand</strong>
+        (<code>newiCode('=', NULL, right)</code>). Read <code>IC_RIGHT</code>, not <code>IC_LEFT</code>.
+    </li>
+    <li>
+        <strong>Do not emit two immediates in one ALU op.</strong> On TEC30 <code>opcode[7:6]==11</code> is
+        the 16-bit-address class, so <code>and dst,#a,#b</code> silently becomes a branch/JAL. When promoting
+        a narrow operand, fill high bytes with the machine-zero cell <code>0</code>, not <code>#0</code>
+        (<code>tec30_byte_text</code>, <code>gen.c:1921</code>).
+    </li>
+    <li>
+        <strong>The carry flag is a resource.</strong> <code>mov</code> preserves it,
+        <code>and/or/xor/tst</code> clear it, arithmetic/shifts/branches clobber it. Any helper that is
+        supposed to return a flag cannot use <code>ret</code> (which is <code>tst</code>+<code>jle</code> and
+        clears carry); use a raw <code>jle [1,2]</code>. Keep <code>carry_state</code> in sync via
+        <code>tec30_emit</code>.
+    </li>
+    <li>
+        <strong>Every function shares page-0 registers.</strong> Anything live across a call must be
+        spilled; indirect calls/unknown callees use the full clobber mask. Forgetting this produces "works
+        until you add a function call" bugs.
+    </li>
+    <li>
+        <strong><code>jal</code> uses a single link pair.</strong> A function that calls another must save
+        <code>lr</code> (cells 1/2) into its own frame cells (<code>tec30_frame_save</code>,
+        <code>gen.c:989</code>), restore before <code>ret</code>. Reentrant frames save it on the software
+        stack.
+    </li>
+    <li>
+        <strong>The return staging region is cells 5..15</strong>, overlapping scratch; only up to 11 bytes
+        are supported. Return-only temps can be fused into cells 5..8 only.
+    </li>
+    <li>
+        <strong>Pointer indirection needs a flush.</strong> <code>tec30_ptr_work</code> may leave the
+        pointer in the operand's own cells, but <code>jal [10,11]</code> reads 10/11;
+        <code>tec30_pcall</code> must <code>tec30_ptr_flush()</code> first (<code>gen.c:3395</code>). This was
+        a real return-to-0x0200 bug.
+    </li>
+    <li>
+        <strong><code>*char</code> helpers must copy the full 16-bit result</strong>
+        (<code>add 5,20</code>/<code>add 6,21</code>), not just the low byte. This was a real index-scaling
+        bug.
+    </li>
+    <li>
+        <strong>Initialized globals</strong> currently emit an unlabeled init block before
+        <code>jal main</code> that <code>ret</code>s to <code>lr=0</code>; keep state in BSS and seed it in
+        <code>main()</code> (AGENTS.md).
+    </li>
+    <li>
+        <strong><code>--reentrant</code> frame region exhaustion</strong>: the default page-0 frame region
+        is <code>0x32-0xBF</code>; a huge translation unit can exhaust it, after which codegen silently drops
+        frames/spills and returns corrupt. Only raise <code>TEC30_FRAME_LIMIT</code> if the unit links no
+        float/wide helper (those use <code>0xC0-0xFF</code>).
+    </li>
+    <li>
+        <strong><code>return &lt;struct lvalue&gt;</code></strong> once copied too few bytes;
+        <code>eval_expr</code> copies field-by-field into a local deliberately. Do not "simplify".
+    </li>
+    <li>
+        <strong>Narrow operand promotion</strong> must zero/sign-extend high bytes
+        (<code>tec30_copy_to_cell</code>), or parenthesised calls and array indexing corrupt.
+    </li>
+    <li>
+        <strong>Compile with <code>-o</code></strong>
+        (<code>sdcc -mtec30 -S -o out.asm in.c</code>). Without it, <code>glue()</code> crashes appending a
+        NULL <code>file_ext</code> (<code>SDCCglue.c:2324</code>).
+    </li>
+    <li>
+        <strong>Editing the port requires <code>touch</code>ing the symlinked sources</strong> in
+        <code>sdcc/src/tec30/*.c</code> before <code>make sdcc-cc</code>, because per-file symlink mtimes do
+        not track the overlay target. New port <code>.c</code> files must be added to <code>setup.sh</code>'s
+        symlink list and linked into the checkout.
+    </li>
+    <li>
+        <strong><code>make lint</code> is broken on this box</strong> (Verilator missing include dir); use
+        iverilog/sby.
+    </li>
+</ol>
+
+<h2>13. A worked micro-example</h2>
+
+<p>
+<code>int add (int a, int b) { return a + b; }</code> (2-byte <code>int</code>, non-reentrant, static
+PARM cells). Roughly what SDCC hands the port:
+</p>
+
+<pre><code>FUNCTION add
+  '='  result=iTemp0, right=&lt;parm a&gt; (actually receives)
+  '+'  result=iTemp1, left=iTempA, right=iTempB
+  RETURN left=iTemp1
+ENDFUNCTION</code></pre>
+
+<p>
+With <code>--i-code-in-asm</code> you would see the iCode comments; with <code>TEC30_NOPEEP=1</code>
+you would see the raw emitters. The <code>'+'</code> emitter walks bytes LSB→MSB
+(<code>gen.c:2219</code>), clearing carry on the first byte:
+</p>
+
+<pre><code>; illustrative, exact cells depend on allocation
+_add:
+        tst     0, 0, #0                          ; C = 0
+        add     f1, _add_PARM_0+1, _add_PARM_1+1  ; LSB
+        add     f0, _add_PARM_0,   _add_PARM_1    ; MSB, carry-in
+        mov     ret_hi, f0                        ; byte 0 = MSB
+        mov     ret_lo, f1                        ; byte 1 = LSB
+        ret                                       ; tst + jle [lr]</code></pre>
+
+<p>
+The exact register choice is the allocator's; the byte order, carry discipline, and ret staging are
+not. This is the entire flavour of a TEC30 backend: byte-serial, carry-chained, memory-memory.
+</p>
+
+<h2>14. Port-from-scratch checklist</h2>
+
+<ol>
+    <li>
+        Copy a simple existing port's shape (<code>src/&lt;port&gt;/main.c</code>, <code>gen.c</code>,
+        <code>ralloc.c</code>, <code>glue.c</code>, <code>peeph.def</code>, <code>Makefile.in</code>).
+    </li>
+    <li>
+        Register it: <code>configure.ac</code>, <code>Makefile.common.in</code>, <code>sdccconf_in.h</code>,
+        <code>SDCCmain.c</code> <code>_ports[]</code>, <code>port.h</code> id/extern.
+    </li>
+    <li>
+        Fill <code>PORT</code>: type sizes, segment names, default maps, <code>fun_prefix</code>,
+        <code>unqualified_pointer</code>, stack direction, <code>magic</code>.
+    </li>
+    <li>
+        Decide the ABI before writing <code>gen.c</code>: parameter locations, return location,
+        link/return mechanism, call-clobber set, frame/spill regions.
+    </li>
+    <li>
+        Implement <code>assignRegisters</code> (linear scan is fine) and <code>genCode</code> over the iCode
+        chain.
+    </li>
+    <li>
+        Provide <code>peep.getSize/notUsed/canAssign</code> if you want peephole, then write
+        <code>peeph.def</code>.
+    </li>
+    <li>
+        Provide <code>glue</code> post-processing and an assembler (or reuse asxxxx with an assembler
+        tree).
+    </li>
+    <li>
+        Add runtime helpers for <code>* / %</code>, variable shifts, float, memcpy, and recursion if
+        needed.
+    </li>
+    <li>
+        Verify with: <code>--dump-i-code</code> (front-to-middle), <code>TEC30_DBG</code>
+        (middle-to-back), <code>TEC30_NOPEEP</code> (raw emission), then real RTL simulation
+        (<code>make sim_c</code>) or an emulator. Do not trust a functional simulator alone.
+    </li>
+</ol>
+
+<h2>15. Where to go next in the source</h2>
+
+<ul>
+    <li>
+        Front end → iCode: <code>sdcc/src/SDCCicode.c</code> (<code>newiCode</code>,
+        <code>ast2iCode</code>, <code>geniCode*</code>).
+    </li>
+    <li>
+        Middle end: <code>sdcc/src/SDCCopt.c</code> (<code>eBBlockFromiCode</code>),
+        <code>SDCCBBlock.c</code>, <code>SDCClrange.c</code>, <code>SDCCdflow.c</code>.
+    </li>
+    <li>
+        Generic interfaces: <code>sdcc/src/port.h</code>, <code>sdcc/src/SDCCgen.c</code>,
+        <code>sdcc/src/SDCCpeeph.c</code>.
+    </li>
+    <li>Output: <code>sdcc/src/SDCCglue.c</code>, <code>sdcc/src/SDCCmem.c</code>.</li>
+    <li>
+        TEC30 port:
+        <code>compiler/sdcc-tec30/src/tec30/{main.c,gen.c,ralloc.c,glue.c,peeph.def}</code>.
+    </li>
+    <li>
+        Assembler/simulator:
+        <code>compiler/astec30/{astec30.c,asm.md,sim.py,rt/}</code>.
+    </li>
+</ul>
+
+<p>
+The single most useful reading order for a new backend author:
+<code>SDCCicode.h</code> (operand/iCode) → <code>SDCCicode.c</code>
+<code>geniCodeAssign/geniCodeCall/geniCodeParms</code> → <code>SDCCopt.c</code>
+<code>eBBlockFromiCode</code> tail → <code>port.h</code> → the TEC30 <code>ralloc.c</code>
+then <code>gen.c</code> → <code>peeph.def</code> → <code>glue.c</code>. That path takes you
+from "what the front end gives me" to "what I emit and how it is optimised and printed."
+</p>
+
+</body>
+</html>
