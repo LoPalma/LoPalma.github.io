@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sumup</title>
+</head>
+<body>
+    <p align="right">
+        <a href="https://lopalma.github.io/">lopalma.github.io</a>
+    </p>
+
+    <h1>Sumup of the last weeks</h1>
+
+    <p>
+        I have basically left this entire website to starve for many weeks. I simply did not have anything interesting to work on,
+        and decided that posting random one-shot projects was not worth it, and was just low quality content ("having standards" they call it).
+        As for Tec30, I recently published the docs, which were written by me (and tweaked by AI, that also wrote the CSS), as well
+        as a super chunky guide on how to port your own CPU to SDCC, again, tweaked by AI (asked to insert accurate line references) but
+        it sure took a little bit of extra liberty by "tweak" since it added bold text and it kinda just seems like the entire thing is just slop now.
+        Nothing important, really, since it really is the only guide on the internet with a step-by-step tutorial on how to port your own CPU to SDCC.
+        I even managed to dislocate my patella fully, which was quite the interesting experience about ~4 weeks ago, very peculiar.
+    </p>
+
+    <h2>lpbox</h2>
+
+    <p>
+        I do not intend on having this post just act as a generic update, which is why I present to you <code>lp_box</code>.
+        It's a single header C library (will write python and rust wrappers as well) to keep "the slop under control".
+        Essentially it's a simple thin-wrapper that isolates whicheever executable you drop this in, by setting permissions
+        in a dedicated C structure, and then you can run the application with basically no overhead (linux ~3ms, macOS ~12ms).
+        This way if you are writing software and are not sure if it might just be an RCE vector, or just unsafe in general, you can 
+        just drop the header in and it will prevent it from reading, writing, executing any program you don't want it to execute.
+        Manually writing configurations for it is absolutely horrifying. I found out by trying to run a python script: technically you
+        can allow it to run the python interpreter, but said interpreter has its own dependencies that must be allowed to run as well,
+        alternatively, you can drop a python intepreter <i>inside</i> the thin-wrapper but that spikes RAM for no reason.
+    </p>
+
+    <p>
+        I have also planned windows support but I am hating the windows API on a trascendental level.<br>
+        Linux was a breeze to implement this in, thanks to <code>clone3()</code> and landlock. MacOS wasn't
+        too insane: it's a very clean system under the hood, and the only complaint I have is SeatBelt being deprecated.
+        <br> Just why? MacOS internally relies on it anyways. <br>
+        It also has the very weird quirk of being coded in scheme! Lovely, and very GNU-style to have LISP in here.
+        It's not "bad LISP" either, it's very clean, no nonsense and straightforward. I appreaciate that. <br>
+        Now let's take a moment to hate windows all toghether. <br>
+    </p>
+
+    <p>
+        Windows might just have the <i>most verbose, bloated, heavy</i> API I have ever seen. Everything is a "kernel object", 
+        and first of all, the code is super verbose. I get it: abbreviations ruin legibility, but do I really need to write
+        <code>DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName()</code>? Yes, you saw that right. It exists. It sounds like a joke
+        but it is not satire, genuinely. Or <code>PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES</code> on the enum side. <br>
+        Now, clearly, a little "form" is not what makes an API bad. But the fact a function takes 73 characters to type is basically a joke.
+        "At least windows internals stay self documenting". <br>
+        Hell nah, you wish. <code>LPCSTR</code>, <code>DWORD_PTR</code>, <code>HWND</code>, and <code>LPVOID</code> are all in there.
+        You see uppercase definitions: these must be constants, right? Wrong. They are typedefs. <br>
+    </p>
+
+    <p>
+        I knew Windows didn't have <code>fork()</code>, I was "prepared" for that.<br>
+        What I was NOT prepared for was finding out you need to fill in a 12-argument monster function known as
+        <code>CreateProcessAsUserW()</code> just to run any executable.<br>
+        And then you need to fill in a <code>STARTUPINFOEXW</code> structure, which is a 24-field structure, as well.
+        Windows is NOT for the weak (nor the sane).<br>
+    </p>
+
+    <p>
+        In windows' defense I must say that it's a huge, old system, and somehow it never broke backwards compatibility for decades.
+        Even if the string type literally changes depending on which decade the API function that uses it was written in. <br>
+        I also have to say that the windows API is very well documented, and the documentation is very clear. What is not
+        clear is "how did we end up here".
+    </p>
+
+    <h2>Conclusion</h2>
+    <p>
+        The rant ends here (for now). I will be testing (and maybe releasing?) the library pretty soon, and will document
+        in much more minute detail how much I suffered trying to bend NT into submission to my will. <br>
+    </p>
+</body>
+</html>
