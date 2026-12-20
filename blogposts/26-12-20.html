@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>lp_box v1</title>
+</head>
+<body>
+    <p align="right">
+        <a href="https://lopalma.github.io/">lopalma.github.io</a>
+    </p>
+
+
+    <h1>About <code>lp_box</code></h1>
+    <p>
+        I shipped <code>lp_box</code> V1, which honestly was not quite as good as I thought.
+        I was wise to pick this project as a way to learn more about security in software: the more advanced
+        the security features, the longer startup latency, and the more complex the code. Coomplex code
+        is not in itself a problem but since this is three programs wearing a trench coat to look like a single
+        API, more advanced security features means the API would look more of a franken-thing than it does right now.
+        And it's not clean right now either, but it's a decent starting point.
+    </p>
+    <p>
+        Shoutout to DeepSeek for letting me dictate the philosophy and implementation strategies without actually
+        having to write WinAPI code. I would not have survived.
+    </p>
+
+    <h2>Future work</h2>
+
+    <p>
+        Testing windows support using github's CI is <i>somewhat fine</i> but I definetely need to get my hands on a real
+        windows machine or a virtual machine. Both require me to endure dire challenges:
+        <ul>
+            <li>A VM will not fit on my current thinkpad. I would need an external storage device I have to buy.</li>
+            <li>A real windows machine costs money.</li>
+        </ul>
+        Still, CI testing is better than nothing, and I can always use a VM later on. For the current
+        state of things, CI testing suffices (though it woudln't hurt to have a bigger SSD to fit the massive xilinx toolchain).
+    </p>
+
+    <h2>Small wins</h2>
+    <p>
+        I decided to give this site a tiny little bit of style: I added little gifs in the home page. <br>
+        Of course don't you expect ACTUAL style, that's reserved for pages that are worth looking at (like docs).
+    </p>
+
+    <h2>Next updates</h2>
+    <p>
+        I am currently still working on <code>lp_box</code> and also was lately experimenting with yet another programming language, 
+        hopefully making up for Juno's catastrophic failure, ha.
+    </p>
+
+</body>
+</html>
